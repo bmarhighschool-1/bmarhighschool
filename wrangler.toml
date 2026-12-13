@@ -5,21 +5,10 @@ name = "school-management-system"
 compatibility_date = "2026-01-01"
 pages_build_output_dir = "dist"
 
-
 # Bind a Cloudflare KV namespace named SCHOOL_KV in Cloudflare Pages Dashboard:
 #   Workers & Pages -> Your Project -> Settings -> Bindings -> Add -> KV Namespace -> Variable name: SCHOOL_KV
 #
 # Optional Wrangler CLI binding (fill in your own KV namespace ID only if deploying via CLI):
-[[kv_namespaces]]
-binding = "SCHOOL_KV"
-id = "YOUR_OWN_KV_NAMESPACE_ID"
-  
-  "kv_namespaces": [
-    {
-      "binding": "KV",
-      "id": "f41371a9a3014cfdb5c5757d5c5417c9",
-      
-      // Optional: preview_id used when running `wrangler dev` for local dev
-      "preview_id": "<ID_OF_PREVIEW_KV_NAMESPACE_FOR_LOCAL_DEVELOPMENT>"
-    }
-  ]
+# [[kv_namespaces]]
+# binding = "SCHOOL_KV"
+# id = "YOUR_OWN_KV_NAMESPACE_ID"
