@@ -1,13 +1,18 @@
-{
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "WORKER-NAME",
-  "main": "src/index.ts",
-  "compatibility_date": "2025-02-04",
-  "observability": {
-    "enabled": true
-  },
+# Cloudflare Pages configuration
+# Deploy via GitHub integration (Build command: npm run build, Output dir: dist)
 
-  // Add this to your wrangler.jsonc
+name = "school-management-system"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+
+# Bind a Cloudflare KV namespace named SCHOOL_KV in Cloudflare Pages Dashboard:
+#   Workers & Pages -> Your Project -> Settings -> Bindings -> Add -> KV Namespace -> Variable name: SCHOOL_KV
+#
+# Optional Wrangler CLI binding (fill in your own KV namespace ID only if deploying via CLI):
+# [[kv_namespaces]]
+# binding = "SCHOOL_KV"
+# id = "YOUR_OWN_KV_NAMESPACE_ID"
   "kv_namespaces": [
     {
       "binding": "KV",
@@ -17,4 +22,3 @@
       "preview_id": "<ID_OF_PREVIEW_KV_NAMESPACE_FOR_LOCAL_DEVELOPMENT>"
     }
   ]
-}
