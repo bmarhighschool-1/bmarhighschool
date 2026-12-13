@@ -93,7 +93,7 @@ import {
   type TeacherPublicProfile,
   type UserAccount,
 } from './types/school';
-
+ 
 function SchoolAppContent() {
   const [lang, setLang] = useState<Language>('bn');
   const [darkMode, setDarkMode] = useState(false);
@@ -101,7 +101,7 @@ function SchoolAppContent() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
-
+ 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
@@ -109,7 +109,7 @@ function SchoolAppContent() {
     token: string;
     user: UserAccount;
   } | null>(null);
-
+ 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
   const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
   const [notices, setNotices] = useState<Notice[]>(DEFAULT_DEMO_NOTICES);
@@ -119,7 +119,7 @@ function SchoolAppContent() {
   const [teachersPublic, setTeachersPublic] = useState<TeacherPublicProfile[]>(
     DEFAULT_DEMO_TEACHERS_PUBLIC
   );
-
+ 
   // Authenticated collections
   const [students, setStudents] = useState<StudentPrivateRecord[]>([]);
   const [teachers, setTeachers] = useState<TeacherPrivateRecord[]>([]);
@@ -140,7 +140,7 @@ function SchoolAppContent() {
   const [guardianMessengerRecords, setGuardianMessengerRecords] = useState<GuardianMessengerRecord[]>([]);
   const [messengerLogs, setMessengerLogs] = useState<MessengerLogItem[]>([]);
   const [messengerSettings, setMessengerSettings] = useState<MessengerSettingsDoc | null>(null);
-
+ 
   const [evalContext, setEvalContext] = useState<{
     subject?: string;
     className?: string;
@@ -148,7 +148,7 @@ function SchoolAppContent() {
     date?: string;
     fromProfile?: boolean;
   }>({});
-
+ 
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -186,22 +186,22 @@ function SchoolAppContent() {
   const [showPushPrompt, setShowPushPrompt] = useState(false);
   const [pushPromptBusy, setPushPromptBusy] = useState(false);
   const pushAutoRegisteredUidRef = useRef<string | null>(null);
-
+ 
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
-
+ 
   const historyReadyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
   const hasUserRef = useRef(false);
   hasUserRef.current = Boolean(activeUser);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-
+ 
   useEffect(() => {
     document.title = 'School Management System';
   }, []);
-
+ 
   // Mobile & browser Back button navigation support
   useEffect(() => {
     const initialState = window.history.state as {
@@ -216,7 +216,7 @@ function SchoolAppContent() {
       );
     }
     historyReadyRef.current = true;
-
+ 
     const handlePopState = (event: PopStateEvent) => {
       const st = event.state as {
         portalView?: 'public' | 'workspace';
@@ -232,11 +232,11 @@ function SchoolAppContent() {
         setMode('public');
       }
     };
-
+ 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
-
+ 
   useEffect(() => {
     if (!historyReadyRef.current) return;
     if (skipHistoryPushRef.current) {
@@ -261,18 +261,18 @@ function SchoolAppContent() {
       window.location.pathname + window.location.search
     );
   }, [mode, activeTab, activeUser]);
-
+ 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
-
+ 
   // Network online/offline listeners + IndexedDB initial hydration
   useEffect(() => {
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-
+ 
     void (async () => {
       const [cSettings, cBanners, cNotices, cStuPub, cTchPub, cPending] = await Promise.all([
         getCachedSnapshot<SchoolSettings>('settings'),
@@ -289,7 +289,7 @@ function SchoolAppContent() {
       if (cTchPub && cTchPub.length > 0) setTeachersPublic(cTchPub);
       setPendingOps(cPending);
     })();
-
+ 
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -320,24 +320,24 @@ function SchoolAppContent() {
       .catch(() => {
         // offline
       });
-
+ 
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
   }, []);
-
+ 
   const refreshPending = useCallback(async () => {
     const ops = await listPendingOperations();
     setPendingOps(ops.filter((o) => o.status !== 'Synced'));
   }, []);
-
+ 
   const handleSyncNow = useCallback(async () => {
     if (!navigator.onLine || !firebaseUser || !isFirebaseConfigured || !db) return;
     const ops = await listPendingOperations();
     const toSync = ops.filter((o) => o.status === 'Pending' || o.status === 'Failed');
     if (toSync.length === 0) return;
-
+ 
     setSyncing(true);
     try {
       for (const op of toSync) {
@@ -373,13 +373,13 @@ function SchoolAppContent() {
       setSyncing(false);
     }
   }, [firebaseUser, refreshPending]);
-
+ 
   useEffect(() => {
     if (!isOffline && firebaseUser) {
       void handleSyncNow();
     }
   }, [isOffline, firebaseUser, handleSyncNow]);
-
+ 
   // Auth listener & server-verified Super Admin authorization
   useEffect(() => {
     if (!isFirebaseConfigured || !auth || !db) {
@@ -394,7 +394,7 @@ function SchoolAppContent() {
         setMode((prev) => (portalSession ? prev : 'public'));
         return;
       }
-
+ 
       try {
         let serverSession: {
           isSuperAdmin?: boolean;
@@ -413,7 +413,7 @@ function SchoolAppContent() {
         } catch {
           // Offline or API unreachable
         }
-
+ 
         const isServerSuperAdmin = Boolean(serverSession.isSuperAdmin && fbUser.emailVerified);
         const superAdminConfigured = serverSession.superAdminConfigured ?? true;
         if (typeof serverSession.superAdminConfigured === 'boolean') {
@@ -422,7 +422,7 @@ function SchoolAppContent() {
             superAdminConfigured: serverSession.superAdminConfigured,
           }));
         }
-
+ 
         const userRef = doc(db, 'users', fbUser.uid);
         let snapExists = false;
         let snapData: UserAccount | null = null;
@@ -435,7 +435,7 @@ function SchoolAppContent() {
         } catch {
           // Firestore may deny read if rules/admin doc not yet bootstrapped on new project
         }
-
+ 
         if (snapExists && snapData) {
           const account: UserAccount = { ...snapData };
           if (isServerSuperAdmin) {
@@ -505,7 +505,7 @@ function SchoolAppContent() {
     });
     return unsub;
   }, []);
-
+ 
   // Public collections listeners (zero PII)
   useEffect(() => {
     if (!isFirebaseConfigured || !db) return;
@@ -520,7 +520,7 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public settings listener warning:', err)
     );
-
+ 
     const unsubBanners = onSnapshot(
       query(collection(db, 'home_banners'), limit(20)),
       (snap) => {
@@ -532,7 +532,7 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public banners listener warning:', err)
     );
-
+ 
     const unsubStuPub = onSnapshot(
       query(collection(db, 'student_public_profiles'), limit(50)),
       (snap) => {
@@ -544,7 +544,7 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public students listener warning:', err)
     );
-
+ 
     const unsubTchPub = onSnapshot(
       query(collection(db, 'teacher_public_profiles'), limit(50)),
       (snap) => {
@@ -556,7 +556,7 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public teachers listener warning:', err)
     );
-
+ 
     const unsubPubLib = onSnapshot(
       query(
         collection(db, 'library_books'),
@@ -569,7 +569,7 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public library listener warning:', err)
     );
-
+ 
     return () => {
       unsubSettings();
       unsubBanners();
@@ -578,7 +578,7 @@ function SchoolAppContent() {
       unsubPubLib();
     };
   }, []);
-
+ 
   // Notices listener (respects audience rules)
   useEffect(() => {
     if (portalSession || !isFirebaseConfigured || !db) return;
@@ -595,7 +595,7 @@ function SchoolAppContent() {
             limit(50)
           )
         : query(collection(db, 'notices'), where('audience', '==', 'All'), limit(30));
-
+ 
     const unsub = onSnapshot(
       noticesQ,
       (snap) => {
@@ -609,15 +609,15 @@ function SchoolAppContent() {
     );
     return unsub;
   }, [userAccount, portalSession]);
-
+ 
   // Role-gated authenticated listeners
   useEffect(() => {
     if (!authReady || !firebaseUser || !userAccount || portalSession || !isFirebaseConfigured || !db) return;
-
+ 
     const uid = firebaseUser.uid;
     const role = userAccount.role;
     const unsubs: (() => void)[] = [];
-
+ 
     // Dedicated Scanner Device account: QR scan + device status + attendance only (zero student/teacher PII)
     if (role === 'scanner') {
       unsubs.push(
@@ -645,7 +645,7 @@ function SchoolAppContent() {
         unsubs.forEach((fn) => fn());
       };
     }
-
+ 
     const isAdmin = role === 'super_admin' || role === 'school_admin';
     const isHead = isAdmin || role === 'head_teacher';
     const isTeacher = isHead || role === 'teacher';
@@ -653,7 +653,7 @@ function SchoolAppContent() {
     const isStaff = isTeacher || isAccountant || role === 'receptionist';
     const isParent = role === 'parent';
     const ownershipField = isParent ? 'parentUid' : 'ownerUid';
-
+ 
     // Students
     const stuQ = isStaff
       ? query(collection(db, 'students'), limit(250))
@@ -665,7 +665,7 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'students')
       )
     );
-
+ 
     // Attendance
     const attQ = isStaff
       ? query(collection(db, 'attendance_events'), limit(250))
@@ -677,7 +677,7 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
       )
     );
-
+ 
     // Daily Evaluations
     const evalQ = isStaff
       ? query(collection(db, 'daily_evaluations'), limit(250))
@@ -689,7 +689,7 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'daily_evaluations')
       )
     );
-
+ 
     // Exam Marks
     const marksQ = isTeacher
       ? query(collection(db, 'exam_marks'), limit(80))
@@ -706,7 +706,7 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'exam_marks')
       )
     );
-
+ 
     // Fees
     if (isAccountant || role === 'receptionist' || !isStaff) {
       const feesQ =
@@ -721,7 +721,7 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     // QR tokens (Staff see all; linked student/teacher owner sees own)
     if (isStaff) {
       unsubs.push(
@@ -757,7 +757,7 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     // Teachers (Head/Admin see all; other staff see own linked teacher record)
     if (isHead) {
       unsubs.push(
@@ -783,7 +783,7 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     // Messages listener
     if (isHead) {
       unsubs.push(
@@ -837,7 +837,7 @@ function SchoolAppContent() {
         );
       }
     }
-
+ 
     if (isAccountant) {
       unsubs.push(
         onSnapshot(
@@ -848,17 +848,70 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     if (isAdmin) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'users'), limit(80)),
-          (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
-          (e) => handleFirestoreError(e, OperationType.LIST, 'users')
-        )
-      );
+      let cancelled = false;
+      let usersUnsubscribe: (() => void) | null = null;
+ 
+      const listenToUsers = () => {
+        if (cancelled || usersUnsubscribe) return;
+        // The registry is synced by the Primary Super Admin; show every registered user.
+        usersUnsubscribe = onSnapshot(
+          collection(db, 'users'),
+          (snapshot) => {
+            const allUsers = snapshot.docs.map((item) => ({
+              ...item.data(),
+              uid: String(item.data().uid || item.id),
+            }) as UserAccount);
+            setUsersList(allUsers);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'users')
+        );
+      };
+ 
+      const syncFirebaseAuthUsers = async () => {
+        // Only the Primary Super Admin may enumerate Firebase Authentication accounts.
+        if (userAccount.role !== 'super_admin') {
+          listenToUsers();
+          return;
+        }
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const response = await fetch('/api/admin/firebase-users', {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${idToken}` },
+            cache: 'no-store',
+          });
+          const result = (await response.json().catch(() => ({}))) as {
+            ok?: boolean;
+            count?: number;
+            error?: string;
+          };
+          if (!response.ok || !result.ok) {
+            throw new Error(result.error || 'Firebase Authentication User list could not be synchronized.');
+          }
+          if (!cancelled) listenToUsers();
+        } catch (error) {
+          if (!cancelled) {
+            console.error('Firebase Auth directory sync failed:', error);
+            setAuthBannerMsg(
+              error instanceof Error
+                ? `Firebase User তালিকা লোড হয়নি: ${error.message}`
+                : 'Firebase User তালিকা লোড হয়নি। Cloudflare Secret ও permissions পরীক্ষা করুন।'
+            );
+            // Still show registry entries already present in Firestore.
+            listenToUsers();
+          }
+        }
+      };
+ 
+      void syncFirebaseAuthUsers();
+      unsubs.push(() => {
+        cancelled = true;
+        if (usersUnsubscribe) usersUnsubscribe();
+      });
     }
-
+ 
     // Library Books
     const libQ = isStaff
       ? query(collection(db, 'library_books'), limit(80))
@@ -875,7 +928,7 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'library_books')
       )
     );
-
+ 
     if (isStaff) {
       unsubs.push(
         onSnapshot(
@@ -907,12 +960,12 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     return () => {
       unsubs.forEach((fn) => fn());
     };
   }, [authReady, firebaseUser, userAccount, portalSession]);
-
+ 
   // Staff/Admin: Sync school snapshot to server for ID+Password portal logins & flush pending credential writes
   useEffect(() => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
@@ -923,7 +976,7 @@ function SchoolAppContent() {
     const isAccountant = isHead || role === 'accountant';
     const isStaff = isTeacher || isAccountant || role === 'receptionist';
     if (!isStaff) return;
-
+ 
     const timer = window.setTimeout(async () => {
       try {
         const idToken = await firebaseUser.getIdToken().catch(() => null);
@@ -956,7 +1009,7 @@ function SchoolAppContent() {
         // ignore network hiccup
       }
     }, 1500);
-
+ 
     return () => window.clearTimeout(timer);
   }, [
     firebaseUser,
@@ -979,11 +1032,11 @@ function SchoolAppContent() {
     notifications,
     libraryBooks,
   ]);
-
+ 
   const flushPortalPending = useCallback(async () => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
     if (['student', 'parent', 'scanner'].includes(userAccount.role)) return;
-
+ 
     const cleanFields = (raw: Record<string, unknown>) => {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(raw)) {
@@ -991,7 +1044,7 @@ function SchoolAppContent() {
       }
       return out;
     };
-
+ 
     try {
       const idToken = await firebaseUser.getIdToken().catch(() => null);
       if (!idToken) return;
@@ -1009,19 +1062,19 @@ function SchoolAppContent() {
       };
       const items = data.items || [];
       if (items.length === 0) return;
-
+ 
       const ackIds: string[] = [];
       for (const item of items) {
         try {
           const batch = writeBatch(db);
           const now = serverTimestamp();
           const payload = cleanFields(item.payload || {});
-
+ 
           const cleanBase = { ...payload };
           delete cleanBase.id;
           delete cleanBase.createdAt;
           delete cleanBase.updatedAt;
-
+ 
           const upsertDoc = async (
             colName: string,
             docId: string,
@@ -1048,7 +1101,7 @@ function SchoolAppContent() {
             }
             batch.set(ref, dataToWrite, { merge: true });
           };
-
+ 
           if (item.kind === 'evaluation') {
             const evalRef = doc(db, 'daily_evaluations', item.docId);
             const existingSnap = await getDoc(evalRef).catch(() => null);
@@ -1229,11 +1282,11 @@ function SchoolAppContent() {
       // ignore
     }
   }, [firebaseUser, userAccount, portalSession, isOffline]);
-
+ 
   useEffect(() => {
     void flushPortalPending();
   }, [flushPortalPending]);
-
+ 
   const fetchPortalData = useCallback(async (token: string) => {
     const resp = await fetch('/api/portal/data', {
       cache: 'no-store',
@@ -1276,7 +1329,7 @@ function SchoolAppContent() {
     if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
     return data;
   }, []);
-
+ 
   const handleCredentialLogin = async (
     identifier: string,
     password: string
@@ -1356,7 +1409,7 @@ function SchoolAppContent() {
         : 'Unable to reach portal login service.';
     }
   };
-
+ 
   const handleGoogleSignIn = async (): Promise<string | null> => {
     if (!navigator.onLine) {
       return t('noInternetLogin');
@@ -1389,7 +1442,7 @@ function SchoolAppContent() {
           : 'Google Sign-In failed.';
     }
   };
-
+ 
   const handleSignOut = async () => {
     setAuthBannerMsg(null);
     if (portalSession) {
@@ -1422,7 +1475,7 @@ function SchoolAppContent() {
     }
     setMode('public');
   };
-
+ 
   const handleSeedDemo = async () => {
     if (!userAccount || !isFirebaseConfigured || !db) return;
     setSeeding(true);
@@ -1432,7 +1485,7 @@ function SchoolAppContent() {
       setSeeding(false);
     }
   };
-
+ 
   const handleStartDailyEval = (
     subject?: string,
     classSection?: string,
@@ -1449,11 +1502,11 @@ function SchoolAppContent() {
     setEvalContext({ subject, className, section, date, fromProfile });
     setActiveTab('dailyEval');
   };
-
+ 
   const isHeadOrAdmin = Boolean(
     activeUser && ['super_admin', 'school_admin', 'head_teacher'].includes(activeUser.role)
   );
-
+ 
   const fallbackPeerTeachers: TeacherPrivateRecord[] =
     peerTeachers.length > 0
       ? peerTeachers
@@ -1471,7 +1524,7 @@ function SchoolAppContent() {
             phone: '',
             status: tp.status,
           }));
-
+ 
   useEffect(() => {
     if (mode !== 'workspace' || !activeUser) {
       setShowPushPrompt(false);
@@ -1488,7 +1541,7 @@ function SchoolAppContent() {
     ) {
       return;
     }
-
+ 
     if (Notification.permission === 'granted') {
       setShowPushPrompt(false);
       if (pushAutoRegisteredUidRef.current !== activeUser.uid) {
@@ -1503,12 +1556,12 @@ function SchoolAppContent() {
       }
       return;
     }
-
+ 
     if (Notification.permission === 'denied') {
       setShowPushPrompt(false);
       return;
     }
-
+ 
     try {
       const key = `notif_prompted_${activeUser.uid}`;
       if (!window.localStorage.getItem(key)) {
@@ -1525,7 +1578,7 @@ function SchoolAppContent() {
     serverCapabilities.vapidPublicKey,
     serverCapabilities.firebasePushConfig,
   ]);
-
+ 
   const handleAllowPushPrompt = async () => {
     if (!activeUser) return;
     setPushPromptBusy(true);
@@ -1547,7 +1600,7 @@ function SchoolAppContent() {
       setShowPushPrompt(false);
     }
   };
-
+ 
   const handleDismissPushPrompt = () => {
     if (activeUser) {
       try {
@@ -1558,10 +1611,10 @@ function SchoolAppContent() {
     }
     setShowPushPrompt(false);
   };
-
+ 
   const refreshPortal = () =>
     portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
-
+ 
   if (mode === 'public' || !activeUser) {
     return (
       <>
@@ -1592,7 +1645,7 @@ function SchoolAppContent() {
       </>
     );
   }
-
+ 
   return (
     <WorkspaceShell
       lang={lang}
@@ -1644,7 +1697,7 @@ function SchoolAppContent() {
           onNavigate={(tab) => setActiveTab(tab as WorkspaceTab)}
         />
       )}
-
+ 
       {activeTab === 'students' &&
         (hasPermission(activeUser, settings, 'students_view') ||
           hasPermission(activeUser, settings, 'students_admission')) && (
@@ -1663,7 +1716,7 @@ function SchoolAppContent() {
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
-
+ 
       {activeTab === 'teachers' && hasPermission(activeUser, settings, 'teachers_manage') && (
         <TeachersView
           lang={lang}
@@ -1679,7 +1732,7 @@ function SchoolAppContent() {
           onStartDailyEval={handleStartDailyEval}
         />
       )}
-
+ 
       {activeTab === 'dailyEval' &&
         (hasPermission(activeUser, settings, 'daily_eval') ||
           hasPermission(activeUser, settings, 'class_attendance')) && (
@@ -1703,7 +1756,7 @@ function SchoolAppContent() {
             onPortalEvalSuccess={refreshPortal}
           />
         )}
-
+ 
       {activeTab === 'qrScanner' &&
         (hasPermission(activeUser, settings, 'qr_scan') ||
           hasPermission(activeUser, settings, 'scanner_status')) && (
@@ -1724,7 +1777,7 @@ function SchoolAppContent() {
             onPendingChanged={() => void refreshPending()}
           />
         )}
-
+ 
       {activeTab === 'exams' && hasPermission(activeUser, settings, 'exams_marks') && (
         <ExamsResultsView
           lang={lang}
@@ -1736,7 +1789,7 @@ function SchoolAppContent() {
           onPortalSyncSuccess={refreshPortal}
         />
       )}
-
+ 
       {activeTab === 'finance' &&
         (hasPermission(activeUser, settings, 'finance_fees') ||
           hasPermission(activeUser, settings, 'finance_ledger')) && (
@@ -1751,7 +1804,7 @@ function SchoolAppContent() {
             onPortalSyncSuccess={refreshPortal}
           />
         )}
-
+ 
       {activeTab === 'bannersNotices' && hasPermission(activeUser, settings, 'notices_manage') && (
         <NoticesBannersView
           lang={lang}
@@ -1764,7 +1817,7 @@ function SchoolAppContent() {
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
-
+ 
       {activeTab === 'settings' &&
         (hasPermission(activeUser, settings, 'settings_manage') ||
           hasPermission(activeUser, settings, 'system_settings')) && (
@@ -1787,7 +1840,7 @@ function SchoolAppContent() {
             onCapabilitiesChange={setServerCapabilities}
           />
         )}
-
+ 
       {activeTab === 'library' &&
         hasPermission(activeUser, settings, 'library_access') && (
           <LibraryView
@@ -1801,7 +1854,7 @@ function SchoolAppContent() {
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
-
+ 
       {activeTab === 'myPortal' && (
         <PersonalPortalView
           lang={lang}
@@ -1828,7 +1881,7 @@ function SchoolAppContent() {
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
-
+ 
       {showPushPrompt && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-sm w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4">
@@ -1957,7 +2010,7 @@ function SchoolAppContent() {
     </WorkspaceShell>
   );
 }
-
+ 
 export default function App() {
   return (
     <ErrorBoundary>
