@@ -7,7 +7,6 @@ interface KVNamespaceLike {
 export interface CloudflareEnv {
   SCHOOL_KV?: KVNamespaceLike;
   SUPER_ADMIN_EMAIL?: string;
-  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   CONFIG_ENCRYPTION_KEY?: string;
   FIREBASE_CONFIG_JSON?: string;
   FIREBASE_CONFIG?: string;
@@ -61,8 +60,9 @@ interface IntegrationSecrets {
  
 interface PortalCredentialRecord {
   userId: string;
-  role: 'student' | 'teacher' | 'staff';
+  role: 'super_admin' | 'school_admin' | 'head_teacher' | 'teacher' | 'accountant' | 'receptionist' | 'student' | 'parent' | 'scanner' | 'staff';
   recordId: string;
+  linkedStudentIds?: string[];
   displayName: string;
   className?: string;
   section?: string;
@@ -76,8 +76,9 @@ interface PortalCredentialRecord {
 interface PortalSessionPayload {
   uid: string;
   userId: string;
-  role: 'student' | 'teacher' | 'staff';
+  role: 'super_admin' | 'school_admin' | 'head_teacher' | 'teacher' | 'accountant' | 'receptionist' | 'student' | 'parent' | 'scanner' | 'staff';
   recordId: string;
+  linkedStudentIds?: string[];
   displayName: string;
   className?: string;
   section?: string;
@@ -460,188 +461,6 @@ async function verifySuperAdmin(
   return { uid: authUser.uid, email: authUser.email };
 }
  
- 
- 
-interface FirebaseServiceAccount {
-  project_id: string;
-  client_email: string;
-  private_key: string;
-}
- 
-interface FirebaseAuthDirectoryUser {
-  localId: string;
-  email?: string;
-  displayName?: string;
-  photoUrl?: string;
-  emailVerified?: boolean;
-  disabled?: boolean;
-}
- 
-function pemPrivateKeyToBytes(pem: string): Uint8Array<ArrayBuffer> {
-  const clean = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '');
-  const binary = atob(clean);
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
- 
-async function getFirebaseServiceAccountAccessToken(
-  env: CloudflareEnv,
-  expectedProjectId: string
-): Promise<{ token: string; account: FirebaseServiceAccount }> {
-  const raw = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (!raw) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON Secret is missing in Cloudflare.');
- 
-  let account: FirebaseServiceAccount;
-  try {
-    account = JSON.parse(raw) as FirebaseServiceAccount;
-  } catch {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
-  }
-  if (!account.project_id || !account.client_email || !account.private_key) {
-    throw new Error('Service Account JSON is missing project_id, client_email, or private_key.');
-  }
-  if (account.project_id !== expectedProjectId) {
-    throw new Error('Service Account Project ID does not match the active Firebase Project.');
-  }
- 
-  const now = Math.floor(Date.now() / 1000);
-  const header = toBase64Url(encoder.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
-  const claim = toBase64Url(
-    encoder.encode(
-      JSON.stringify({
-        iss: account.client_email,
-        scope: 'https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/datastore',
-        aud: 'https://oauth2.googleapis.com/token',
-        iat: now,
-        exp: now + 3600,
-      })
-    )
-  );
-  const unsigned = `${header}.${claim}`;
-  const key = await crypto.subtle.importKey(
-    'pkcs8',
-    pemPrivateKeyToBytes(account.private_key),
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, encoder.encode(unsigned));
-  const assertion = `${unsigned}.${toBase64Url(new Uint8Array(signature))}`;
- 
-  const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion,
-    }),
-  });
-  const tokenBody = (await tokenResponse.json().catch(() => ({}))) as {
-    access_token?: string;
-    error_description?: string;
-    error?: string;
-  };
-  if (!tokenResponse.ok || !tokenBody.access_token) {
-    throw new Error(tokenBody.error_description || tokenBody.error || 'Could not obtain Google service token.');
-  }
-  return { token: tokenBody.access_token, account };
-}
- 
-async function listAllFirebaseAuthUsers(
-  projectId: string,
-  accessToken: string
-): Promise<FirebaseAuthDirectoryUser[]> {
-  const all: FirebaseAuthDirectoryUser[] = [];
-  let pageToken = '';
-  for (let page = 0; page < 100; page++) {
-    const url = new URL(
-      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:batchGet`
-    );
-    url.searchParams.set('maxResults', '1000');
-    if (pageToken) url.searchParams.set('pageToken', pageToken);
-    const response = await fetch(url.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const body = (await response.json().catch(() => ({}))) as {
-      users?: FirebaseAuthDirectoryUser[];
-      nextPageToken?: string;
-      error?: { message?: string };
-    };
-    if (!response.ok) {
-      throw new Error(body.error?.message || `Firebase Authentication directory request failed (${response.status}).`);
-    }
-    all.push(...(body.users || []));
-    pageToken = body.nextPageToken || '';
-    if (!pageToken) return all;
-  }
-  throw new Error('Firebase Authentication directory exceeded the safe 100-page limit.');
-}
- 
-function firestoreString(value: unknown): { stringValue: string } {
-  return { stringValue: String(value ?? '') };
-}
- 
-async function ensureFirebaseUserRegistry(
-  projectId: string,
-  databaseId: string,
-  accessToken: string,
-  authUser: FirebaseAuthDirectoryUser,
-  primaryEmail: string
-): Promise<Record<string, unknown>> {
-  const documentUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/users/${encodeURIComponent(authUser.localId)}`;
-  const readResponse = await fetch(documentUrl, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  let existingFields: Record<string, any> = {};
-  if (readResponse.ok) {
-    const existing = (await readResponse.json()) as { fields?: Record<string, any> };
-    existingFields = existing.fields || {};
-  } else if (readResponse.status !== 404) {
-    const detail = await readResponse.text();
-    throw new Error(`Could not read users/${authUser.localId}: ${detail.slice(0, 220)}`);
-  }
- 
-  const currentRole = existingFields.role?.stringValue || 'student';
-  const email = (authUser.email || existingFields.email?.stringValue || '').trim();
-  let role = currentRole;
-  if (email.toLowerCase() === primaryEmail) role = 'super_admin';
-  else if (currentRole === 'super_admin') role = 'school_admin';
- 
-  const fields: Record<string, unknown> = {
-    uid: firestoreString(authUser.localId),
-    id: firestoreString(authUser.localId),
-    email: firestoreString(email),
-    displayName: firestoreString(authUser.displayName || existingFields.displayName?.stringValue || email || 'Firebase User'),
-    role: firestoreString(role),
-    updatedAt: { timestampValue: new Date().toISOString() },
-  };
-  if (!existingFields.createdAt) fields.createdAt = { timestampValue: new Date().toISOString() };
-  if (authUser.photoUrl && !existingFields.photoUrl) fields.photoUrl = firestoreString(authUser.photoUrl);
- 
-  const patchUrl = new URL(documentUrl);
-  Object.keys(fields).forEach((field) => patchUrl.searchParams.append('updateMask.fieldPaths', field));
-  const patchResponse = await fetch(patchUrl.toString(), {
-    method: 'PATCH',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ fields }),
-  });
-  if (!patchResponse.ok) {
-    const detail = await patchResponse.text();
-    throw new Error(`Could not create/update users/${authUser.localId}: ${detail.slice(0, 240)}`);
-  }
-  return {
-    uid: authUser.localId,
-    email,
-    displayName: authUser.displayName || email || 'Firebase User',
-    role,
-    photoUrl: authUser.photoUrl || '',
-  };
-}
- 
 async function verifyStaffOrAdmin(
   request: Request,
   env: CloudflareEnv
@@ -875,43 +694,6 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       isCustom: active.isCustom,
       source: active.source,
     });
-  }
- 
- 
-  // Super Admin: import every Firebase Authentication account into the users registry.
-  if (method === 'GET' && route === '/admin/firebase-users') {
-    const admin = await verifySuperAdmin(request, env);
-    if (!admin) return jsonResponse({ error: 'Verified Primary Super Admin authorization required.' }, 403);
- 
-    try {
-      const activeFb = await getActiveFirebaseConfig(env);
-      if (!activeFb.configured || !activeFb.config?.projectId) {
-        return jsonResponse({ error: 'Firebase Web Config is not configured.' }, 503);
-      }
-      const primaryEmail = getSuperAdminEmail(env);
-      const { token } = await getFirebaseServiceAccountAccessToken(env, activeFb.config.projectId);
-      const authUsers = await listAllFirebaseAuthUsers(activeFb.config.projectId, token);
-      const databaseId = activeFb.config.firestoreDatabaseId || '(default)';
-      const syncedUsers: Record<string, unknown>[] = [];
-      for (const authUser of authUsers) {
-        if (!authUser.localId) continue;
-        syncedUsers.push(
-          await ensureFirebaseUserRegistry(
-            activeFb.config.projectId,
-            databaseId,
-            token,
-            authUser,
-            primaryEmail
-          )
-        );
-      }
-      return jsonResponse({ ok: true, count: syncedUsers.length, users: syncedUsers });
-    } catch (error) {
-      return jsonResponse(
-        { error: error instanceof Error ? error.message : 'Firebase User directory sync failed.' },
-        500
-      );
-    }
   }
  
   // 3. Super Admin: Get integration status
@@ -1272,7 +1054,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const body = await parseJsonBody(request);
     const rawUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
     const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
-    const role = body.role === 'teacher' || body.role === 'staff' ? body.role : 'student';
+    const allowedRoles = new Set([
+      'super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant',
+      'receptionist', 'student', 'parent', 'scanner', 'staff',
+    ]);
+    const requestedRole = typeof body.role === 'string' ? body.role : '';
+    if (!allowedRoles.has(requestedRole)) {
+      return jsonResponse({ error: 'A valid portal role is required.' }, 400);
+    }
+    if (requestedRole === 'super_admin' && staff.role !== 'super_admin') {
+      return jsonResponse({ error: 'Only the Primary Super Admin can assign the Super Admin role.' }, 403);
+    }
+    const role = requestedRole as PortalCredentialRecord['role'];
     const displayName =
       typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 160) : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -1297,6 +1090,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
  
     const existingForKey = creds[normalizedKey];
+    const linkedStudentIds = Array.isArray(body.linkedStudentIds)
+      ? [...new Set(body.linkedStudentIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 50)
+      : (existingForKey?.linkedStudentIds || []);
     if (existingForKey && existingForKey.recordId !== recordId) {
       return jsonResponse({ error: 'This User ID is already assigned to another record.' }, 409);
     }
@@ -1323,6 +1119,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       userId: rawUserId,
       role,
       recordId,
+      linkedStudentIds,
       displayName: displayName || existingForKey?.displayName || rawUserId,
       className:
         typeof body.className === 'string'
@@ -1427,6 +1224,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       className: rec.className,
       section: rec.section,
       subject: rec.subject,
+      linkedStudentIds: rec.role === 'parent'
+        ? (rec.linkedStudentIds?.length ? rec.linkedStudentIds : (rec.recordId.startsWith('parent_') ? [rec.recordId.slice(7)] : []))
+        : [],
     });
  
     return jsonResponse({
@@ -1437,8 +1237,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         displayName: rec.displayName,
         email: `${rec.userId}@portal.local`,
         role: rec.role,
-        linkedStudentId: rec.role === 'student' ? rec.recordId : '',
-        linkedTeacherId: rec.role !== 'student' ? rec.recordId : '',
+        linkedStudentId: rec.role === 'student' ? rec.recordId : (rec.role === 'parent' ? ((rec.linkedStudentIds?.[0]) || (rec.recordId.startsWith('parent_') ? rec.recordId.slice(7) : '')) : ''),
+        linkedStudentIds: rec.role === 'parent'
+          ? (rec.linkedStudentIds?.length ? rec.linkedStudentIds : (rec.recordId.startsWith('parent_') ? [rec.recordId.slice(7)] : []))
+          : [],
+        linkedTeacherId: ['teacher', 'staff', 'head_teacher', 'accountant', 'receptionist', 'school_admin', 'super_admin'].includes(rec.role) ? rec.recordId : '',
       },
       recordId: rec.recordId,
     });
@@ -1473,6 +1276,26 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         notifications: (snap.notifications || []).filter(
           (n) => n.studentId === rid || n.templateType === 'Notice'
         ),
+      });
+    }
+ 
+    if (session.role === 'parent') {
+      const linkedIds = Array.isArray(session.linkedStudentIds) && session.linkedStudentIds.length
+        ? session.linkedStudentIds
+        : (rid.startsWith('parent_') ? [rid.slice(7)] : []);
+      const linkedIdSet = new Set(linkedIds);
+      return jsonResponse({
+        settings: snap.settings || null,
+        students: (snap.students || []).filter((s) => linkedIdSet.has(String(s.id || ''))),
+        teachers: [],
+        qrTokens: (snap.qrTokens || []).filter((q) => linkedIdSet.has(String(q.studentId || '')) && q.active !== false),
+        attendance: (snap.attendance || []).filter((a) => linkedIdSet.has(String(a.studentId || ''))),
+        evaluations: (snap.evaluations || []).filter((e) => linkedIdSet.has(String(e.studentId || ''))),
+        examMarks: (snap.examMarks || []).filter((m) => linkedIdSet.has(String(m.studentId || '')) && m.published === true),
+        fees: (snap.fees || []).filter((f) => linkedIdSet.has(String(f.studentId || ''))),
+        notices: allNotices.filter((n) => ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))),
+        messages: allMessages.filter((m) => linkedIdSet.has(String(m.recipientId || '')) || m.senderUid === session.uid || m.recipientUid === session.uid),
+        notifications: (snap.notifications || []).filter((n) => linkedIdSet.has(String(n.studentId || '')) || n.templateType === 'Notice'),
       });
     }
  
