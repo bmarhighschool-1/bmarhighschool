@@ -1,5 +1,6 @@
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { buildFirestoreSchoolSummaryPayload, computeSchoolSummary } from './schoolSummary';
 import type {
   HomeBanner,
   Notice,
@@ -485,6 +486,18 @@ export async function seedSampleSchoolData(actorUid: string): Promise<void> {
       recordedBy: actorUid,
       createdAt: now,
     });
+
+    const seededSummary = computeSchoolSummary({
+      settings: DEFAULT_SCHOOL_SETTINGS,
+      students: DEFAULT_DEMO_STUDENTS_PUBLIC,
+      teachers: DEFAULT_DEMO_TEACHERS_PUBLIC,
+      notices: DEFAULT_DEMO_NOTICES,
+      banners: DEFAULT_DEMO_BANNERS,
+    });
+    batch.set(
+      doc(db, 'school_summary', 'main'),
+      buildFirestoreSchoolSummaryPayload(seededSummary, actorUid, now)
+    );
 
     await batch.commit();
   } catch (err) {

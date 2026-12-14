@@ -7,6 +7,7 @@
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["super_admin", "school_admin"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
@@ -22,8 +23,14 @@
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "role": {
           "type": "string",
-          "enum": ["super_admin", "school_admin", "head_teacher", "teacher", "accountant", "receptionist", "student", "parent", "scanner"]
+          "enum": ["super_admin", "school_admin", "head_teacher", "teacher", "staff", "accountant", "receptionist", "student", "parent", "scanner"]
         },
+        "assignmentStatus": { "type": "string", "enum": ["pending", "assigned", "linked"] },
+        "isPrimarySuperAdmin": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "disabled"] },
+        "emailVerified": { "type": "boolean" },
+        "providerId": { "type": "string", "maxLength": 60 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
         "linkedStudentId": { "type": "string", "maxLength": 128 },
         "linkedStudentIds": { "type": "array" },
         "linkedTeacherId": { "type": "string", "maxLength": 128 },
@@ -84,6 +91,28 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["nameBn", "nameEn", "eiin", "academicYear", "duplicateScanWindowSec", "whatsappEnabled", "updatedBy", "updatedAt"]
+    },
+    "SchoolSummary": {
+      "title": "SchoolSummary",
+      "description": "Central non-PII aggregate school-wide dashboard counters shared identically across all portals.",
+      "type": "object",
+      "properties": {
+        "totalStudents": { "type": "number" },
+        "activeStudents": { "type": "number" },
+        "totalTeachers": { "type": "number" },
+        "activeTeachers": { "type": "number" },
+        "totalClasses": { "type": "number" },
+        "classList": { "type": "array" },
+        "publishedNoticesCount": { "type": "number" },
+        "activeBannersCount": { "type": "number" },
+        "todayDate": { "type": "string", "maxLength": 20 },
+        "todayAttendanceCount": { "type": "number" },
+        "todayEvaluationsCount": { "type": "number" },
+        "syncedAt": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["totalStudents", "activeStudents", "totalTeachers", "activeTeachers", "totalClasses", "classList", "publishedNoticesCount", "activeBannersCount", "todayDate", "todayAttendanceCount", "todayEvaluationsCount", "updatedBy", "updatedAt"]
     },
     "HomeBanner": {
       "title": "HomeBanner",
@@ -637,6 +666,10 @@
     "/school_settings/{settingId}": {
       "schema": { "$ref": "#/entities/SchoolSettings" },
       "description": "School profile, academic policies, and public Cloudinary upload preset."
+    },
+    "/school_summary/{summaryId}": {
+      "schema": { "$ref": "#/entities/SchoolSummary" },
+      "description": "Unified school-wide aggregate statistics displayed identically on all portals."
     },
     "/home_banners/{bannerId}": {
       "schema": { "$ref": "#/entities/HomeBanner" },

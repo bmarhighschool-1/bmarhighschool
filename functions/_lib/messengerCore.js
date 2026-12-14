@@ -4,6 +4,7 @@
 
 export const META_GRAPH_VERSION = 'v21.0';
 export const KV_FIREBASE_OVERRIDE_KEY = 'sms:firebase_config';
+export const KV_FIREBASE_HISTORY_KEY = 'sms:firebase_history:enc';
 export const KV_INTEGRATIONS_KEY = 'sms:integrations:enc';
 export const KV_CONFIG_AUDIT_KEY = 'sms:config_audit_logs';
 
@@ -17,9 +18,54 @@ export const STAFF_ADMIN_ROLES = new Set([
   'school_admin',
   'head_teacher',
   'teacher',
+  'staff',
   'accountant',
   'receptionist',
 ]);
+export const ALLOWED_USER_ROLES = new Set([
+  'super_admin',
+  'school_admin',
+  'head_teacher',
+  'teacher',
+  'staff',
+  'accountant',
+  'receptionist',
+  'student',
+  'parent',
+  'scanner',
+]);
+
+export const ALL_MANAGEABLE_PERMISSIONS = new Set([
+  'view_dashboard',
+  'students_view',
+  'students_admission',
+  'teachers_manage',
+  'class_attendance',
+  'daily_eval',
+  'exams_marks',
+  'finance_fees',
+  'finance_ledger',
+  'qr_scan',
+  'scanner_status',
+  'guardian_contact',
+  'notices_manage',
+  'library_access',
+  'personal_portal',
+  'settings_manage',
+]);
+
+const DEFAULT_ROLE_PERMS_SERVER = {
+  super_admin: [...ALL_MANAGEABLE_PERMISSIONS, 'system_settings'],
+  school_admin: [...ALL_MANAGEABLE_PERMISSIONS],
+  head_teacher: [...ALL_MANAGEABLE_PERMISSIONS],
+  teacher: ['view_dashboard', 'students_view', 'class_attendance', 'daily_eval', 'exams_marks', 'qr_scan', 'guardian_contact', 'library_access', 'personal_portal'],
+  staff: ['view_dashboard', 'students_view', 'qr_scan', 'library_access', 'personal_portal'],
+  accountant: ['view_dashboard', 'students_view', 'finance_fees', 'finance_ledger', 'library_access', 'personal_portal'],
+  receptionist: ['view_dashboard', 'students_view', 'students_admission', 'finance_fees', 'qr_scan', 'guardian_contact', 'library_access', 'personal_portal'],
+  student: ['library_access', 'personal_portal'],
+  parent: ['library_access', 'personal_portal'],
+  scanner: ['qr_scan', 'scanner_status'],
+};
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -65,6 +111,10 @@ export function readEnv(env, ...keys) {
 
 export function getSuperAdminEmail(env = {}) {
   return readEnv(env, 'SUPER_ADMIN_EMAIL').toLowerCase();
+}
+
+export function getSuperAdminUsername(env = {}) {
+  return readEnv(env, 'SUPER_ADMIN_USERNAME').toLowerCase() || 'superadmin@sajibmulla';
 }
 
 export function isSuperAdminEmailConfigured(env = {}) {
@@ -128,12 +178,28 @@ export async function decryptKvJson(env, raw, fallback) {
   }
 }
 
+export async function readKvConfigAuditLogs(env) {
+  if (!env?.SCHOOL_KV) return [];
+  try {
+    const raw = await env.SCHOOL_KV.get(KV_CONFIG_AUDIT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object' && parsed.iv && parsed.data) {
+      const dec = await decryptKvJson(env, raw, []);
+      return Array.isArray(dec) ? dec : [];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
 export async function appendKvConfigAuditLog(env, entry) {
   if (!env?.SCHOOL_KV) return;
   try {
-    const raw = await env.SCHOOL_KV.get(KV_CONFIG_AUDIT_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    const next = Array.isArray(list) ? list : [];
+    const list = await readKvConfigAuditLogs(env);
+    const next = Array.isArray(list) ? [...list] : [];
     next.unshift({
       id: `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       action: String(entry.action || 'CONFIG_UPDATE').slice(0, 80),
@@ -141,33 +207,323 @@ export async function appendKvConfigAuditLog(env, entry) {
       summary: String(entry.summary || '').slice(0, 400),
       actorUid: String(entry.actorUid || '').slice(0, 128),
       actorEmail: String(entry.actorEmail || '').slice(0, 160),
+      previousProjectId: entry.previousProjectId ? String(entry.previousProjectId).slice(0, 128) : undefined,
+      newProjectId: entry.newProjectId ? String(entry.newProjectId).slice(0, 128) : undefined,
+      source: entry.source ? String(entry.source).slice(0, 40) : undefined,
       createdAt: new Date().toISOString(),
     });
     if (next.length > 100) next.length = 100;
-    await env.SCHOOL_KV.put(KV_CONFIG_AUDIT_KEY, JSON.stringify(next));
+    await env.SCHOOL_KV.put(KV_CONFIG_AUDIT_KEY, await encryptKvJson(env, next));
   } catch {
     // non-fatal
   }
 }
 
-export function normalizeFirebaseConfigObj(raw) {
-  if (!raw || typeof raw !== 'object') return null;
+export function maskFirebaseApiKey(apiKey = '') {
+  const clean = String(apiKey || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 8) return '••••';
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+export function validateFirebaseConfigInput(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Firebase configuration payload must be an object.' };
+  }
   const projectId = String(raw.projectId || '').trim();
   const apiKey = String(raw.apiKey || '').trim();
   const appId = String(raw.appId || '').trim();
   const authDomain = String(
     raw.authDomain || (projectId ? `${projectId}.firebaseapp.com` : '')
   ).trim();
-  if (!projectId || !apiKey || !appId || !authDomain) return null;
+  const firestoreDatabaseId = String(raw.firestoreDatabaseId || '(default)').trim() || '(default)';
+  const storageBucket = String(raw.storageBucket || '').trim();
+  const messagingSenderId = String(raw.messagingSenderId || '').trim();
+  const measurementId = String(raw.measurementId || '').trim();
+
+  if (!projectId || !apiKey || !appId || !authDomain) {
+    return { ok: false, error: 'projectId, appId, apiKey, and authDomain are required.' };
+  }
+  if (!/^[a-z0-9-]{4,64}$/.test(projectId)) {
+    return {
+      ok: false,
+      error: 'Invalid projectId format (lowercase letters, digits, hyphens, 4–64 chars).',
+    };
+  }
+  if (apiKey.length < 16 || apiKey.length > 200 || /\s/.test(apiKey)) {
+    return { ok: false, error: 'Invalid Firebase Web apiKey format.' };
+  }
+  if (appId.length < 5 || appId.length > 200 || /\s/.test(appId)) {
+    return { ok: false, error: 'Invalid Firebase appId format.' };
+  }
+  if (
+    authDomain.length > 200 ||
+    !/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(authDomain)
+  ) {
+    return {
+      ok: false,
+      error: 'Invalid authDomain hostname (expected e.g. my-project.firebaseapp.com).',
+    };
+  }
+  if (
+    firestoreDatabaseId !== '(default)' &&
+    !/^[a-z0-9-]{3,64}$/.test(firestoreDatabaseId)
+  ) {
+    return { ok: false, error: 'Invalid firestoreDatabaseId format.' };
+  }
+  if (storageBucket && (storageBucket.length > 200 || /\s/.test(storageBucket))) {
+    return { ok: false, error: 'Invalid storageBucket format.' };
+  }
+  if (messagingSenderId && (messagingSenderId.length > 80 || /\s/.test(messagingSenderId))) {
+    return { ok: false, error: 'Invalid messagingSenderId format.' };
+  }
+  if (measurementId && (measurementId.length > 80 || /\s/.test(measurementId))) {
+    return { ok: false, error: 'Invalid measurementId format.' };
+  }
+
   return {
-    projectId,
-    appId,
-    apiKey,
-    authDomain,
-    firestoreDatabaseId: String(raw.firestoreDatabaseId || '(default)').trim() || '(default)',
-    storageBucket: String(raw.storageBucket || '').trim(),
-    messagingSenderId: String(raw.messagingSenderId || '').trim(),
-    measurementId: String(raw.measurementId || '').trim(),
+    ok: true,
+    config: {
+      projectId,
+      appId,
+      apiKey,
+      authDomain,
+      firestoreDatabaseId,
+      storageBucket,
+      messagingSenderId,
+      measurementId,
+    },
+  };
+}
+
+export function normalizeFirebaseConfigObj(raw) {
+  const res = validateFirebaseConfigInput(raw);
+  return res.ok ? res.config : null;
+}
+
+export async function probeFirebaseWebApiKey(config) {
+  const valid = validateFirebaseConfigInput(config);
+  if (!valid.ok) return { ok: false, error: valid.error };
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+        valid.config.apiKey
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'connectivity-probe-token' }),
+      }
+    );
+    if (resp.ok) return { ok: true };
+    const data = await resp.json().catch(() => ({}));
+    const msg = String(data?.error?.message || '');
+    if (msg.includes('INVALID_ID_TOKEN') || msg.includes('USER_NOT_FOUND')) {
+      return { ok: true };
+    }
+    if (msg.includes('API_KEY_INVALID') || msg.includes('API key not valid')) {
+      return {
+        ok: false,
+        error: 'The provided Firebase Web API Key is invalid or rejected by Google Identity Toolkit.',
+      };
+    }
+    if (msg.includes('IP_REFERER_BLOCKED') || resp.status === 403) {
+      return {
+        ok: false,
+        error: `Firebase API Key rejected (${msg || `HTTP ${resp.status}`}). Check Google Cloud API key restrictions.`,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to reach Google Identity Toolkit to verify the Firebase API Key.',
+    };
+  }
+}
+
+export async function readKvFirebaseHistory(env = {}) {
+  if (!env?.SCHOOL_KV) return [];
+  try {
+    const raw = await env.SCHOOL_KV.get(KV_FIREBASE_HISTORY_KEY);
+    const list = await decryptKvJson(env, raw, []);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function pushKvFirebaseHistory(env, snapshot) {
+  if (!env?.SCHOOL_KV || !snapshot?.config) return [];
+  const norm = normalizeFirebaseConfigObj(snapshot.config);
+  if (!norm) return await readKvFirebaseHistory(env);
+  const existing = await readKvFirebaseHistory(env);
+  const entry = {
+    id: `fbh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    config: norm,
+    source: String(snapshot.source || 'ui_override').slice(0, 40),
+    savedAt: snapshot.savedAt || new Date().toISOString(),
+    savedBy: String(snapshot.savedBy || '').slice(0, 160),
+    reason: String(snapshot.reason || 'Before configuration change').slice(0, 200),
+  };
+  const top = existing[0];
+  const sameAsTop =
+    top?.config &&
+    top.config.projectId === norm.projectId &&
+    top.config.apiKey === norm.apiKey &&
+    top.config.appId === norm.appId &&
+    (top.config.firestoreDatabaseId || '(default)') === (norm.firestoreDatabaseId || '(default)');
+  const next = sameAsTop ? [entry, ...existing.slice(1)] : [entry, ...existing];
+  if (next.length > 8) next.length = 8;
+  await env.SCHOOL_KV.put(KV_FIREBASE_HISTORY_KEY, await encryptKvJson(env, next));
+  return next;
+}
+
+export function summarizeFirebaseHistory(history = []) {
+  return (Array.isArray(history) ? history : []).map((item) => ({
+    id: String(item.id || ''),
+    projectId: String(item.config?.projectId || ''),
+    authDomain: String(item.config?.authDomain || ''),
+    appId: String(item.config?.appId || ''),
+    firestoreDatabaseId: String(item.config?.firestoreDatabaseId || '(default)'),
+    storageBucket: String(item.config?.storageBucket || ''),
+    apiKeyMasked: maskFirebaseApiKey(item.config?.apiKey || ''),
+    source: String(item.source || 'ui_override'),
+    savedAt: String(item.savedAt || ''),
+    savedBy: String(item.savedBy || ''),
+    reason: String(item.reason || ''),
+  }));
+}
+
+const reauthAttempts = new Map();
+
+function checkReauthRateLimit(key) {
+  const now = Date.now();
+  const rec = reauthAttempts.get(key);
+  if (!rec || rec.resetAt < now) {
+    reauthAttempts.set(key, { count: 0, resetAt: now + 10 * 60 * 1000 });
+    return { allowed: true, record: reauthAttempts.get(key) };
+  }
+  if (rec.count >= 5) {
+    return { allowed: false, record: rec };
+  }
+  return { allowed: true, record: rec };
+}
+
+export async function verifySuperAdminPassword(
+  env = {},
+  password = '',
+  preferredApiKeys = [],
+  rateKey = ''
+) {
+  const superAdminEmail = getSuperAdminEmail(env);
+  if (!superAdminEmail) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'SUPER_ADMIN_EMAIL is not configured in Cloudflare Pages Secrets.',
+    };
+  }
+  const cleanPassword = typeof password === 'string' ? password : '';
+  if (!cleanPassword) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Super Admin password re-verification is required.',
+    };
+  }
+
+  const rk = rateKey || superAdminEmail;
+  const limitState = checkReauthRateLimit(rk);
+  if (!limitState.allowed) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Too many failed password verification attempts. Wait 10 minutes and try again.',
+    };
+  }
+
+  const candidateKeys = [];
+  const pushKey = (k) => {
+    const clean = typeof k === 'string' ? k.trim() : '';
+    if (clean && !candidateKeys.includes(clean)) candidateKeys.push(clean);
+  };
+  for (const k of Array.isArray(preferredApiKeys) ? preferredApiKeys : []) {
+    pushKey(k);
+  }
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  pushKey(activeFb.config?.apiKey);
+  const envFb = resolveEnvFirebaseConfig(env);
+  pushKey(envFb?.apiKey);
+  const history = await readKvFirebaseHistory(env);
+  for (const h of history) {
+    pushKey(h?.config?.apiKey);
+  }
+
+  if (candidateKeys.length === 0) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'No valid Firebase API Key available to verify Super Admin password.',
+    };
+  }
+
+  let sawNetworkError = false;
+  for (const apiKey of candidateKeys) {
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(
+          apiKey
+        )}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: superAdminEmail,
+            password: cleanPassword,
+            returnSecureToken: false,
+          }),
+        }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && String(data?.email || '').trim().toLowerCase() === superAdminEmail) {
+        reauthAttempts.delete(rk);
+        return { ok: true, email: String(data.email).trim(), verifiedAgainstApiKey: apiKey };
+      }
+      const code = String(data?.error?.message || '');
+      if (code.includes('API_KEY_INVALID') || code.includes('PROJECT_NOT_FOUND')) {
+        continue;
+      }
+      if (code.includes('TOO_MANY_ATTEMPTS')) {
+        return {
+          ok: false,
+          status: 429,
+          error: 'Too many attempts reported by Firebase Auth. Please wait and try again.',
+        };
+      }
+      if (code.includes('USER_DISABLED')) {
+        return { ok: false, status: 403, error: 'This Super Admin account is disabled.' };
+      }
+      if (
+        code.includes('INVALID_PASSWORD') ||
+        code.includes('INVALID_LOGIN_CREDENTIALS') ||
+        code.includes('EMAIL_NOT_FOUND')
+      ) {
+        limitState.record.count += 1;
+        return { ok: false, status: 401, error: 'Incorrect Super Admin password.' };
+      }
+    } catch {
+      sawNetworkError = true;
+    }
+  }
+
+  limitState.record.count += 1;
+  return {
+    ok: false,
+    status: sawNetworkError ? 502 : 401,
+    error: sawNetworkError
+      ? 'Unable to reach Firebase Authentication to verify Super Admin password.'
+      : 'Super Admin password verification failed.',
   };
 }
 
@@ -438,18 +794,23 @@ export function parseServiceAccountEnv(env = {}) {
   return null;
 }
 
-let cachedSaToken = { token: '', expMs: 0, email: '' };
+const cachedSaTokens = new Map();
 
-export async function getGoogleServiceAccessToken(env = {}) {
+export async function getGoogleServiceAccessToken(
+  env = {},
+  scopes = ['https://www.googleapis.com/auth/datastore']
+) {
   const sa = parseServiceAccountEnv(env);
   if (!sa) return null;
+  const scopeList = Array.isArray(scopes) && scopes.length > 0
+    ? scopes
+    : ['https://www.googleapis.com/auth/datastore'];
+  const scopeStr = scopeList.join(' ');
+  const cacheKey = `${sa.clientEmail}::${scopeStr}`;
+  const cached = cachedSaTokens.get(cacheKey);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    cachedSaToken.token &&
-    cachedSaToken.email === sa.clientEmail &&
-    cachedSaToken.expMs > Date.now() + 60_000
-  ) {
-    return { accessToken: cachedSaToken.token, projectId: sa.projectId };
+  if (cached && cached.token && cached.expMs > Date.now() + 60_000) {
+    return { accessToken: cached.token, projectId: sa.projectId };
   }
 
   try {
@@ -457,7 +818,7 @@ export async function getGoogleServiceAccessToken(env = {}) {
     const payload = base64UrlEncode(
       JSON.stringify({
         iss: sa.clientEmail,
-        scope: 'https://www.googleapis.com/auth/datastore',
+        scope: scopeStr,
         aud: 'https://oauth2.googleapis.com/token',
         iat: nowSec,
         exp: nowSec + 3600,
@@ -489,11 +850,10 @@ export async function getGoogleServiceAccessToken(env = {}) {
     if (!resp.ok) return null;
     const json = await resp.json();
     if (!json.access_token) return null;
-    cachedSaToken = {
+    cachedSaTokens.set(cacheKey, {
       token: json.access_token,
       expMs: Date.now() + (Number(json.expires_in || 3500) - 60) * 1000,
-      email: sa.clientEmail,
-    };
+    });
     return { accessToken: json.access_token, projectId: sa.projectId };
   } catch {
     return null;
@@ -652,15 +1012,44 @@ export async function fsPatchDoc(fsAuth, collectionPath, docId, patchObj) {
   return fromFirestoreDoc(await resp.json());
 }
 
-export async function fsListCollection(fsAuth, collectionPath, pageSize = 100) {
+export async function fsListCollection(fsAuth, collectionPath, maxTotal = 1000) {
   if (!fsAuth || !fsAuth.baseUrl) return [];
-  const url = `${fsAuth.baseUrl}/${collectionPath}?pageSize=${Math.min(Math.max(1, pageSize), 300)}`;
+  const allDocs = [];
+  let pageToken = '';
+  const targetMax = Math.max(1, Math.min(Number(maxTotal) || 1000, 3000));
+  for (let page = 0; page < 15 && allDocs.length < targetMax; page += 1) {
+    const pageSize = Math.min(300, targetMax - allDocs.length);
+    const qs = new URLSearchParams({ pageSize: String(pageSize) });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `${fsAuth.baseUrl}/${collectionPath}?${qs.toString()}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${fsAuth.bearerToken}` },
+    });
+    if (!resp.ok) break;
+    const json = await resp.json().catch(() => ({}));
+    const docs = Array.isArray(json.documents)
+      ? json.documents.map((d) => fromFirestoreDoc(d)).filter(Boolean)
+      : [];
+    allDocs.push(...docs);
+    if (!json.nextPageToken || docs.length === 0) break;
+    pageToken = String(json.nextPageToken);
+  }
+  return allDocs;
+}
+
+export async function fsDeleteDoc(fsAuth, collectionPath, docId) {
+  if (!fsAuth || !fsAuth.baseUrl) return false;
+  const url = `${fsAuth.baseUrl}/${collectionPath}/${encodeURIComponent(docId)}`;
   const resp = await fetch(url, {
+    method: 'DELETE',
     headers: { Authorization: `Bearer ${fsAuth.bearerToken}` },
   });
-  if (!resp.ok) return [];
-  const json = await resp.json();
-  return Array.isArray(json.documents) ? json.documents.map((d) => fromFirestoreDoc(d)).filter(Boolean) : [];
+  if (resp.status === 404) return true;
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '');
+    throw new Error(`Firestore DELETE ${collectionPath}/${docId} (${resp.status}): ${txt.slice(0, 180)}`);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -698,45 +1087,60 @@ export async function verifyFirebaseCaller(request, env = {}) {
     const uid = String(user.localId);
     const email = String(user.email || '').trim();
     const emailVerified = Boolean(user.emailVerified);
+    const disabled = Boolean(user.disabled);
+    const providerId = String(user.providerUserInfo?.[0]?.providerId || 'password');
+    const lastLoginAt = user.lastLoginAt
+      ? new Date(Number(user.lastLoginAt)).toISOString()
+      : undefined;
     const displayName = String(user.displayName || email || uid).trim();
 
     const superAdminEmail = getSuperAdminEmail(env);
-    const isSuperAdmin = Boolean(
-      emailVerified &&
-        superAdminEmail &&
+    const isPrimarySuperAdmin = Boolean(
+      superAdminEmail &&
         email &&
         email.toLowerCase() === superAdminEmail
     );
 
     const fsAuth = await resolveFirestoreAuth(env, idToken);
     let role = '';
-    if (isSuperAdmin) {
+    let accountStatus = disabled ? 'disabled' : 'active';
+    if (isPrimarySuperAdmin) {
       role = 'super_admin';
+      accountStatus = 'active';
     } else if (fsAuth) {
-      const adminDoc = await fsGetDoc(fsAuth, 'admins', uid).catch(() => null);
-      if (adminDoc) {
-        const rawRole = String(adminDoc.role || 'school_admin');
-        role = rawRole === 'super_admin' ? 'school_admin' : rawRole;
+      const userDoc = await fsGetDoc(fsAuth, 'users', uid).catch(() => null);
+      if (userDoc) {
+        if (userDoc.accountStatus === 'disabled') {
+          accountStatus = 'disabled';
+        }
+        if (accountStatus === 'active' && userDoc.active !== false) {
+          role = String(userDoc.role || '');
+        }
       } else {
-        const userDoc = await fsGetDoc(fsAuth, 'users', uid).catch(() => null);
-        if (userDoc && userDoc.active !== false) {
-          const rawRole = String(userDoc.role || '');
-          // Never elevate a non-SUPER_ADMIN_EMAIL user to super_admin
+        const adminDoc = await fsGetDoc(fsAuth, 'admins', uid).catch(() => null);
+        if (adminDoc && accountStatus === 'active') {
+          const rawRole = String(adminDoc.role || 'school_admin');
           role = rawRole === 'super_admin' ? 'school_admin' : rawRole;
         }
       }
     }
 
+    const active = accountStatus !== 'disabled';
     return {
       uid,
       email,
       emailVerified,
+      disabled,
+      accountStatus,
+      providerId,
+      lastLoginAt,
       displayName,
       role,
-      isSuperAdmin,
+      isPrimarySuperAdmin,
+      isSuperAdmin: isPrimarySuperAdmin,
       idToken,
-      isStaffOrAdmin: STAFF_ADMIN_ROLES.has(role),
-      isAdmin: ['super_admin', 'school_admin', 'head_teacher'].includes(role),
+      isStaffOrAdmin: active && STAFF_ADMIN_ROLES.has(role),
+      isAdmin: active && ['super_admin', 'school_admin', 'head_teacher'].includes(role),
     };
   } catch {
     return null;
@@ -747,10 +1151,1303 @@ export async function verifySuperAdmin(request, env = {}) {
   const superAdminEmail = getSuperAdminEmail(env);
   if (!superAdminEmail) return null;
   const caller = await verifyFirebaseCaller(request, env);
-  if (!caller || !caller.emailVerified || !caller.isSuperAdmin) {
+  if (!caller || !caller.isPrimarySuperAdmin) {
     return null;
   }
   return caller;
+}
+
+export async function listFirebaseAuthUsers(env = {}, explicitProjectId = '') {
+  const sa = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/datastore',
+    'https://www.googleapis.com/auth/identitytoolkit',
+  ]);
+  if (!sa?.accessToken) {
+    return { available: false, users: [], reason: 'service_account_not_configured' };
+  }
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  const projectId = explicitProjectId || activeFb.config?.projectId || sa.projectId;
+  if (!projectId) {
+    return { available: false, users: [], reason: 'firebase_project_not_configured' };
+  }
+
+  const allUsers = [];
+  let nextPageToken = '';
+  for (let page = 0; page < 5; page += 1) {
+    const qs = new URLSearchParams({ maxResults: '500' });
+    if (nextPageToken) qs.set('nextPageToken', nextPageToken);
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/accounts:batchGet?${qs.toString()}`,
+      {
+        headers: { Authorization: `Bearer ${sa.accessToken}` },
+      }
+    );
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      return {
+        available: false,
+        users: allUsers,
+        reason: `identitytoolkit_http_${resp.status}`,
+        error: errText.slice(0, 240),
+      };
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (Array.isArray(data.users)) {
+      allUsers.push(...data.users);
+    }
+    if (!data.nextPageToken) break;
+    nextPageToken = String(data.nextPageToken);
+  }
+  return { available: true, users: allUsers, projectId };
+}
+
+export async function updateFirebaseAuthUserDisabled(env = {}, uid, disabled, explicitProjectId = '') {
+  const sa = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/identitytoolkit',
+  ]);
+  if (!sa?.accessToken) {
+    return { ok: false, skipped: true, reason: 'service_account_not_configured' };
+  }
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  const projectId = explicitProjectId || activeFb.config?.projectId || sa.projectId;
+  if (!projectId) {
+    return { ok: false, skipped: true, reason: 'firebase_project_not_configured' };
+  }
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/accounts:update`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sa.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        localId: uid,
+        disableUser: Boolean(disabled),
+      }),
+    }
+  );
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    return { ok: false, error: errText.slice(0, 240) };
+  }
+  return { ok: true };
+}
+
+export async function createFirebaseAuthUser(
+  env = {},
+  { email, password, displayName = '' },
+  explicitProjectId = ''
+) {
+  const sa = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/identitytoolkit',
+  ]);
+  if (!sa?.accessToken) {
+    return { ok: false, skipped: true, reason: 'service_account_not_configured' };
+  }
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  const projectId = explicitProjectId || activeFb.config?.projectId || sa.projectId;
+  if (!projectId) {
+    return { ok: false, skipped: true, reason: 'firebase_project_not_configured' };
+  }
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/accounts`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sa.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email: String(email || '').trim().toLowerCase(),
+        password: String(password || ''),
+        displayName: String(displayName || '').trim().slice(0, 160),
+        emailVerified: false,
+      }),
+    }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.localId) {
+    const msg = String(data?.error?.message || `identitytoolkit_http_${resp.status}`);
+    return { ok: false, skipped: false, error: msg };
+  }
+  return {
+    ok: true,
+    uid: String(data.localId),
+    email: String(data.email || email).trim(),
+    displayName: String(data.displayName || displayName || '').trim(),
+  };
+}
+
+export async function deleteFirebaseAuthUser(env = {}, uid, explicitProjectId = '') {
+  const sa = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/identitytoolkit',
+  ]);
+  if (!sa?.accessToken) {
+    return { ok: false, skipped: true, reason: 'service_account_not_configured' };
+  }
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  const projectId = explicitProjectId || activeFb.config?.projectId || sa.projectId;
+  if (!projectId) {
+    return { ok: false, skipped: true, reason: 'firebase_project_not_configured' };
+  }
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/accounts:delete`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sa.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ localId: uid }),
+    }
+  );
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    return { ok: false, error: errText.slice(0, 240) };
+  }
+  return { ok: true };
+}
+
+function toIsoMaybe(msOrIso) {
+  if (!msOrIso) return '';
+  if (msOrIso instanceof Date) {
+    return Number.isFinite(msOrIso.getTime()) ? msOrIso.toISOString() : '';
+  }
+  if (typeof msOrIso === 'string' && msOrIso.includes('-')) return msOrIso;
+  const num = Number(msOrIso);
+  if (Number.isFinite(num) && num > 0) return new Date(num).toISOString();
+  return '';
+}
+
+function toFirestoreTimestampDate(val, fallback = new Date()) {
+  if (val instanceof Date && Number.isFinite(val.getTime())) return val;
+  if (typeof val === 'string' && val.trim().length >= 8) {
+    const parsed = new Date(val);
+    if (Number.isFinite(parsed.getTime())) return parsed;
+  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return new Date(val);
+  }
+  return fallback;
+}
+
+function sanitizeOptionalPhotoUrl(val) {
+  const s = typeof val === 'string' ? val.trim().slice(0, 900) : '';
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s) || s.startsWith('/src/assets/')) return s;
+  return '';
+}
+
+export function normalizePortalIdentifierEmail(rawIdentifier = '') {
+  const trimmed = String(rawIdentifier || '').trim();
+  if (trimmed.includes('@')) {
+    return { email: trimmed.toLowerCase(), userId: trimmed };
+  }
+  const cleanLocal = trimmed.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  return {
+    email: cleanLocal ? `${cleanLocal}@provati.school` : '',
+    userId: trimmed,
+  };
+}
+
+export function computeUserAssignmentStatus(userLike = null, isPrimary = false) {
+  if (!userLike || typeof userLike !== 'object') return isPrimary ? 'assigned' : 'pending';
+  const hasLinkedTeacher = Boolean(String(userLike.linkedTeacherId || '').trim());
+  const hasLinkedStudent =
+    Boolean(String(userLike.linkedStudentId || '').trim()) ||
+    (Array.isArray(userLike.linkedStudentIds) && userLike.linkedStudentIds.some((v) => Boolean(String(v || '').trim())));
+  if (hasLinkedTeacher || hasLinkedStudent) return 'linked';
+  const role = String(userLike.role || 'student').trim();
+  if (isPrimary || userLike.isPrimarySuperAdmin || role === 'super_admin' || role === 'school_admin') {
+    return 'assigned';
+  }
+  if (userLike.assignmentStatus === 'pending') return 'pending';
+  if (userLike.assignmentStatus === 'assigned') return 'assigned';
+  return role === 'student' ? 'pending' : 'assigned';
+}
+
+export function buildCleanUserDoc(existingDoc = null, overrides = {}) {
+  const src = existingDoc && typeof existingDoc === 'object' ? existingDoc : {};
+  const merged = { ...src, ...overrides };
+  const uid = String(merged.uid || src.id || '').trim().slice(0, 128);
+  const emailRaw = String(merged.email || '').trim().slice(0, 200);
+  const email = emailRaw.length >= 3 ? emailRaw : `${uid || 'user'}@portal.local`;
+  const displayRaw = String(merged.displayName || '').trim().slice(0, 160);
+  const displayName = displayRaw || email.split('@')[0] || 'School User';
+  const roleCandidate = String(merged.role || 'student').trim();
+  const role = ALLOWED_USER_ROLES.has(roleCandidate) ? roleCandidate : 'student';
+  const nowDate = new Date();
+  const createdAtDate = toFirestoreTimestampDate(merged.createdAt, nowDate);
+  const updatedAtDate = toFirestoreTimestampDate(merged.updatedAt, nowDate);
+  const lastLoginIso = toIsoMaybe(merged.lastLoginAt);
+  const linkedStudentIds = Array.isArray(merged.linkedStudentIds)
+    ? Array.from(
+        new Set(
+          merged.linkedStudentIds
+            .map((v) => String(v || '').trim())
+            .filter((v) => /^[a-zA-Z0-9_-]{1,128}$/.test(v))
+        )
+      ).slice(0, 20)
+    : [];
+  const pushTokens = Array.isArray(merged.pushTokens)
+    ? merged.pushTokens
+        .map((v) => String(v || '').trim().slice(0, 900))
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+  const assignmentStatus = computeUserAssignmentStatus(
+    {
+      ...merged,
+      role,
+      linkedStudentIds,
+    },
+    Boolean(merged.isPrimarySuperAdmin)
+  );
+
+  const clean = {
+    uid,
+    ...(typeof merged.userId === 'string' && merged.userId.trim()
+      ? { userId: merged.userId.trim().slice(0, 80) }
+      : {}),
+    displayName,
+    email,
+    role,
+    assignmentStatus,
+    isPrimarySuperAdmin: Boolean(merged.isPrimarySuperAdmin),
+    accountStatus: merged.accountStatus === 'disabled' ? 'disabled' : 'active',
+    emailVerified: Boolean(merged.emailVerified),
+    providerId: String(merged.providerId || 'password').trim().slice(0, 60) || 'password',
+    ...(lastLoginIso && lastLoginIso.length >= 8 ? { lastLoginAt: lastLoginIso } : {}),
+    linkedStudentId: String(merged.linkedStudentId || '').trim().slice(0, 128),
+    linkedStudentIds,
+    linkedTeacherId: String(merged.linkedTeacherId || '').trim().slice(0, 128),
+    photoUrl: sanitizeOptionalPhotoUrl(merged.photoUrl),
+    ...(typeof merged.messengerId === 'string' && merged.messengerId.trim()
+      ? { messengerId: merged.messengerId.trim().slice(0, 128) }
+      : {}),
+    ...(pushTokens.length > 0 ? { pushTokens } : {}),
+    createdAt: createdAtDate,
+    updatedAt: updatedAtDate,
+  };
+  return clean;
+}
+
+export async function getFirebaseAuthUserByUid(env = {}, uid, explicitProjectId = '') {
+  if (!uid) return null;
+  const sa = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/identitytoolkit',
+  ]);
+  if (!sa?.accessToken) return null;
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env);
+  const projectId = explicitProjectId || activeFb.config?.projectId || sa.projectId;
+  if (!projectId) return null;
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/accounts:lookup`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sa.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ localId: [uid] }),
+      }
+    );
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => ({}));
+    return Array.isArray(json.users) ? json.users[0] || null : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertSessionUserAndAdmin(env = {}, caller) {
+  if (!caller || !caller.uid) return false;
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') return false;
+  const nowDate = new Date();
+  const existingUser = await fsGetDoc(fsAuth, 'users', caller.uid).catch(() => null);
+  if (caller.isPrimarySuperAdmin) {
+    const cleanUser = buildCleanUserDoc(existingUser, {
+      uid: caller.uid,
+      displayName: caller.displayName || existingUser?.displayName || 'Super Admin',
+      email: caller.email,
+      role: 'super_admin',
+      isPrimarySuperAdmin: true,
+      accountStatus: 'active',
+      emailVerified: caller.emailVerified,
+      providerId: caller.providerId || existingUser?.providerId || 'password',
+      lastLoginAt: caller.lastLoginAt || nowDate.toISOString(),
+      createdAt: existingUser?.createdAt || nowDate,
+      updatedAt: nowDate,
+    });
+    await fsSetDoc(fsAuth, 'users', caller.uid, cleanUser).catch(() => {});
+    const existingAdmin = await fsGetDoc(fsAuth, 'admins', caller.uid).catch(() => null);
+    await fsSetDoc(fsAuth, 'admins', caller.uid, {
+      uid: caller.uid,
+      email: cleanUser.email,
+      role: 'super_admin',
+      createdAt: toFirestoreTimestampDate(existingAdmin?.createdAt || existingUser?.createdAt, nowDate),
+    }).catch(() => {});
+    return true;
+  }
+
+  const nextStatus = caller.disabled
+    ? 'disabled'
+    : existingUser?.accountStatus === 'disabled'
+      ? 'disabled'
+      : 'active';
+  const cleanUser = buildCleanUserDoc(existingUser, {
+    uid: caller.uid,
+    displayName:
+      existingUser?.displayName ||
+      caller.displayName ||
+      (caller.email ? caller.email.split('@')[0] : 'School User'),
+    email: caller.email,
+    role: existingUser?.role || caller.role || 'student',
+    isPrimarySuperAdmin: false,
+    accountStatus: nextStatus,
+    emailVerified: caller.emailVerified,
+    providerId: caller.providerId || existingUser?.providerId || 'password',
+    lastLoginAt: caller.lastLoginAt || nowDate.toISOString(),
+    createdAt: existingUser?.createdAt || nowDate,
+    updatedAt: nowDate,
+  });
+  await fsSetDoc(fsAuth, 'users', caller.uid, cleanUser).catch(() => {});
+  return true;
+}
+
+export async function setUserRoleWithSync(env = {}, caller, { uid, role, emailHint = '', displayNameHint = '' }) {
+  const cleanUid = String(uid || '').trim();
+  const cleanRole = String(role || '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    return { status: 400, body: { error: 'Valid user UID is required.' } };
+  }
+  if (!ALLOWED_USER_ROLES.has(cleanRole)) {
+    return { status: 400, body: { error: 'Invalid role selected.' } };
+  }
+  if (cleanUid === caller.uid && !caller.isPrimarySuperAdmin) {
+    return { status: 403, body: { error: 'Users cannot change their own role.' } };
+  }
+  if (cleanUid === caller.uid && !['super_admin', 'school_admin'].includes(cleanRole)) {
+    return { status: 400, body: { error: 'You cannot remove your own admin role.' } };
+  }
+  if (cleanRole === 'super_admin' && !caller.isPrimarySuperAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Only Primary Super Admin can assign or modify the Super Admin role.' },
+    };
+  }
+
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') {
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        fallbackToClient: true,
+        reason: 'service_account_not_configured',
+      },
+    };
+  }
+
+  const existingUser = await fsGetDoc(fsAuth, 'users', cleanUid).catch(() => null);
+  let authUser = null;
+  if (!existingUser) {
+    authUser = await getFirebaseAuthUserByUid(env, cleanUid);
+    if (!authUser && !emailHint) {
+      return { status: 404, body: { error: 'User record not found in Firestore or Firebase Auth.' } };
+    }
+  }
+
+  const superAdminEmail = getSuperAdminEmail(env);
+  const resolvedEmail = String(
+    existingUser?.email || authUser?.email || emailHint || `${cleanUid}@portal.local`
+  ).trim();
+  const targetIsPrimary = Boolean(
+    existingUser?.isPrimarySuperAdmin ||
+      (superAdminEmail && resolvedEmail.toLowerCase() === superAdminEmail)
+  );
+  if (targetIsPrimary) {
+    return {
+      status: 403,
+      body: { error: 'Primary Super Admin role cannot be modified.' },
+    };
+  }
+
+  if ((existingUser?.role === 'super_admin' || cleanRole === 'super_admin') && !caller.isPrimarySuperAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Only Primary Super Admin can assign or modify the Super Admin role.' },
+    };
+  }
+
+  const nowDate = new Date();
+  const hasExistingLink = Boolean(
+    existingUser?.linkedTeacherId ||
+      existingUser?.linkedStudentId ||
+      (Array.isArray(existingUser?.linkedStudentIds) && existingUser.linkedStudentIds.length > 0)
+  );
+  const cleanUser = buildCleanUserDoc(existingUser, {
+    uid: cleanUid,
+    displayName:
+      existingUser?.displayName ||
+      authUser?.displayName ||
+      displayNameHint ||
+      (resolvedEmail ? resolvedEmail.split('@')[0] : 'School User'),
+    email: resolvedEmail,
+    role: cleanRole,
+    assignmentStatus: hasExistingLink ? 'linked' : 'assigned',
+    isPrimarySuperAdmin: false,
+    accountStatus: authUser?.disabled
+      ? 'disabled'
+      : existingUser?.accountStatus === 'disabled'
+        ? 'disabled'
+        : 'active',
+    emailVerified:
+      typeof authUser?.emailVerified === 'boolean'
+        ? authUser.emailVerified
+        : Boolean(existingUser?.emailVerified),
+    providerId: String(
+      authUser?.providerUserInfo?.[0]?.providerId || existingUser?.providerId || 'password'
+    ),
+    lastLoginAt: existingUser?.lastLoginAt || toIsoMaybe(authUser?.lastLoginAt) || '',
+    createdAt: existingUser?.createdAt || toIsoMaybe(authUser?.createdAt) || nowDate,
+    updatedAt: nowDate,
+  });
+
+  await fsSetDoc(fsAuth, 'users', cleanUid, cleanUser);
+
+  const willBeAdmin = cleanRole === 'school_admin' || cleanRole === 'super_admin';
+  if (willBeAdmin) {
+    const existingAdmin = await fsGetDoc(fsAuth, 'admins', cleanUid).catch(() => null);
+    await fsSetDoc(fsAuth, 'admins', cleanUid, {
+      uid: cleanUid,
+      email: cleanUser.email,
+      role: cleanRole,
+      createdAt: toFirestoreTimestampDate(existingAdmin?.createdAt || cleanUser.createdAt, nowDate),
+    });
+  } else {
+    await fsDeleteDoc(fsAuth, 'admins', cleanUid).catch(() => {});
+  }
+
+  await fsSetDoc(fsAuth, 'audit_logs', `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, {
+    action: 'UPDATE_USER_ROLE',
+    module: 'users',
+    targetId: cleanUid,
+    summary: `Changed role of ${cleanUser.email} to ${cleanRole}`.slice(0, 500),
+    actorUid: caller.uid,
+    actorEmail: caller.email || '',
+    actorRole: caller.role || 'super_admin',
+    createdAt: nowDate,
+  }).catch(() => {});
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      serverSynced: true,
+      uid: cleanUid,
+      role: cleanRole,
+      user: {
+        ...cleanUser,
+        createdAt: cleanUser.createdAt.toISOString(),
+        updatedAt: cleanUser.updatedAt.toISOString(),
+      },
+    },
+  };
+}
+
+function isProfileSelectionCompatibleWithRole(role, selection) {
+  const sel = String(selection || 'none').trim();
+  if (!sel || sel === 'none') return true;
+  if (sel.startsWith('unlink_stu:')) return role === 'parent';
+  if (sel.startsWith('stu:')) return role === 'student' || role === 'parent';
+  if (sel.startsWith('tch:')) {
+    return [
+      'super_admin',
+      'school_admin',
+      'head_teacher',
+      'teacher',
+      'staff',
+      'accountant',
+      'receptionist',
+      'scanner',
+    ].includes(role);
+  }
+  return false;
+}
+
+export async function linkUserProfileWithSync(
+  env = {},
+  caller,
+  { uid, selection = 'none', role = '', emailHint = '', displayNameHint = '' }
+) {
+  const cleanUid = String(uid || '').trim();
+  const cleanSelection = String(selection || 'none').trim();
+  const cleanRequestedRole = String(role || '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    return { status: 400, body: { error: 'Valid user UID is required.' } };
+  }
+  if (cleanRequestedRole && !ALLOWED_USER_ROLES.has(cleanRequestedRole)) {
+    return { status: 400, body: { error: 'Invalid role selected.' } };
+  }
+
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') {
+    return {
+      status: 200,
+      body: { ok: false, fallbackToClient: true, reason: 'service_account_not_configured' },
+    };
+  }
+
+  const existingUser = await fsGetDoc(fsAuth, 'users', cleanUid).catch(() => null);
+  const authUser = existingUser ? null : await getFirebaseAuthUserByUid(env, cleanUid);
+  if (!existingUser && !authUser && !emailHint) {
+    return { status: 404, body: { error: 'User not found in Firestore or Firebase Auth.' } };
+  }
+
+  const superAdminEmail = getSuperAdminEmail(env);
+  const resolvedEmail = String(
+    existingUser?.email || authUser?.email || emailHint || `${cleanUid}@portal.local`
+  ).trim();
+  const targetIsPrimary = Boolean(
+    existingUser?.isPrimarySuperAdmin ||
+      (superAdminEmail && resolvedEmail.toLowerCase() === superAdminEmail)
+  );
+  if (targetIsPrimary && cleanRequestedRole && cleanRequestedRole !== 'super_admin') {
+    return { status: 403, body: { error: 'Primary Super Admin role cannot be modified.' } };
+  }
+  if (
+    !caller.isPrimarySuperAdmin &&
+    (existingUser?.role === 'super_admin' || cleanRequestedRole === 'super_admin')
+  ) {
+    return { status: 403, body: { error: 'Only Primary Super Admin can modify a Super Admin user.' } };
+  }
+  if (
+    cleanRequestedRole &&
+    cleanUid === caller.uid &&
+    !caller.isPrimarySuperAdmin &&
+    cleanRequestedRole !== existingUser?.role
+  ) {
+    return { status: 403, body: { error: 'Users cannot change their own role.' } };
+  }
+
+  const targetRole = targetIsPrimary
+    ? 'super_admin'
+    : cleanRequestedRole || String(existingUser?.role || 'student');
+
+  if (!isProfileSelectionCompatibleWithRole(targetRole, cleanSelection)) {
+    return {
+      status: 400,
+      body: { error: `Selected profile type is incompatible with role "${targetRole}".` },
+    };
+  }
+
+  const nowDate = new Date();
+  const allStudents = await fsListCollection(fsAuth, 'students', 1500).catch(() => []);
+  const allTeachers = await fsListCollection(fsAuth, 'teachers', 1000).catch(() => []);
+  const allUsers = await fsListCollection(fsAuth, 'users', 1500).catch(() => []);
+  const allQrTokens = await fsListCollection(fsAuth, 'qr_tokens', 2000).catch(() => []);
+
+  const existingLinkedChildIds = Array.from(
+    new Set(
+      [
+        String(existingUser?.linkedStudentId || '').trim(),
+        ...(Array.isArray(existingUser?.linkedStudentIds) ? existingUser.linkedStudentIds : []),
+      ].filter(Boolean)
+    )
+  );
+
+  let nextStudentId = '';
+  let nextStudentIds = [];
+  let nextTeacherId = '';
+  let summaryLabel = 'Disconnected profile link';
+
+  if (targetRole === 'parent' && cleanSelection.startsWith('unlink_stu:')) {
+    const removeId = cleanSelection.slice('unlink_stu:'.length);
+    nextStudentIds = existingLinkedChildIds.filter((sid) => sid !== removeId);
+    nextStudentId = nextStudentIds[0] || '';
+    const stu = allStudents.find((s) => s.id === removeId);
+    summaryLabel = stu ? `Unlinked child ${stu.nameEn || stu.nameBn} (${stu.studentCode || removeId})` : `Unlinked child ${removeId}`;
+    if (stu && stu.parentUid === cleanUid) {
+      await fsPatchDoc(fsAuth, 'students', stu.id, { parentUid: '', updatedAt: nowDate });
+    }
+  } else if (targetRole === 'parent' && cleanSelection.startsWith('stu:')) {
+    const addId = cleanSelection.slice(4);
+    const stu = allStudents.find((s) => s.id === addId);
+    if (!stu) {
+      return { status: 404, body: { error: 'Selected student profile was not found.' } };
+    }
+    nextStudentIds = Array.from(new Set([...existingLinkedChildIds, addId])).slice(0, 20);
+    nextStudentId = nextStudentIds[0] || '';
+    summaryLabel = `Linked parent to child ${stu.nameEn || stu.nameBn} (${stu.studentCode || stu.id})`;
+    await fsPatchDoc(fsAuth, 'students', stu.id, { parentUid: cleanUid, updatedAt: nowDate });
+    for (const tch of allTeachers) {
+      if (tch.id === existingUser?.linkedTeacherId || tch.ownerUid === cleanUid) {
+        await fsPatchDoc(fsAuth, 'teachers', tch.id, { ownerUid: '', updatedAt: nowDate });
+      }
+    }
+  } else {
+    // Clear previous links held by this user
+    for (const stu of allStudents) {
+      if (
+        stu.id === existingUser?.linkedStudentId ||
+        existingLinkedChildIds.includes(stu.id) ||
+        stu.ownerUid === cleanUid ||
+        stu.parentUid === cleanUid
+      ) {
+        const patch = { updatedAt: nowDate };
+        if (stu.ownerUid === cleanUid) patch.ownerUid = '';
+        if (stu.parentUid === cleanUid) patch.parentUid = '';
+        await fsPatchDoc(fsAuth, 'students', stu.id, patch);
+      }
+    }
+    for (const tch of allTeachers) {
+      if (tch.id === existingUser?.linkedTeacherId || tch.ownerUid === cleanUid) {
+        await fsPatchDoc(fsAuth, 'teachers', tch.id, { ownerUid: '', updatedAt: nowDate });
+      }
+    }
+    for (const qr of allQrTokens) {
+      if (qr.ownerUid === cleanUid) {
+        await fsPatchDoc(fsAuth, 'qr_tokens', qr.id, { ownerUid: '', updatedAt: nowDate });
+      }
+    }
+
+    if (cleanSelection.startsWith('stu:')) {
+      const sid = cleanSelection.slice(4);
+      const stu = allStudents.find((s) => s.id === sid);
+      if (!stu) {
+        return { status: 404, body: { error: 'Selected student profile was not found.' } };
+      }
+      // Prevent duplicate single-owner student profile links by cleanly detaching stale owner user
+      const prevOwnerUid = String(stu.ownerUid || '').trim();
+      if (prevOwnerUid && prevOwnerUid !== cleanUid) {
+        const prevUser = allUsers.find((u) => (u.uid || u.id) === prevOwnerUid);
+        if (prevUser) {
+          const prevKids = (Array.isArray(prevUser.linkedStudentIds) ? prevUser.linkedStudentIds : []).filter(
+            (id) => id !== sid
+          );
+          await fsPatchDoc(fsAuth, 'users', prevOwnerUid, {
+            linkedStudentId: prevKids[0] || '',
+            linkedStudentIds: prevKids,
+            assignmentStatus: prevKids.length > 0 ? 'linked' : 'assigned',
+            updatedAt: nowDate,
+          }).catch(() => {});
+        }
+      }
+      nextStudentId = sid;
+      nextStudentIds = [sid];
+      summaryLabel = `Linked student ${stu.nameEn || stu.nameBn} (${stu.studentCode || sid})`;
+      await fsPatchDoc(fsAuth, 'students', stu.id, { ownerUid: cleanUid, updatedAt: nowDate });
+      for (const qr of allQrTokens.filter((q) => q.studentId === stu.id && q.active !== false)) {
+        await fsPatchDoc(fsAuth, 'qr_tokens', qr.id, { ownerUid: cleanUid, updatedAt: nowDate });
+      }
+    } else if (cleanSelection.startsWith('tch:')) {
+      const tid = cleanSelection.slice(4);
+      const tch = allTeachers.find((t) => t.id === tid);
+      if (!tch) {
+        return { status: 404, body: { error: 'Selected teacher/staff profile was not found.' } };
+      }
+      const prevOwnerUid = String(tch.ownerUid || '').trim();
+      if (prevOwnerUid && prevOwnerUid !== cleanUid) {
+        const prevUser = allUsers.find((u) => (u.uid || u.id) === prevOwnerUid);
+        if (prevUser) {
+          await fsPatchDoc(fsAuth, 'users', prevOwnerUid, {
+            linkedTeacherId: '',
+            assignmentStatus:
+              prevUser.linkedStudentId ||
+              (Array.isArray(prevUser.linkedStudentIds) && prevUser.linkedStudentIds.length > 0)
+                ? 'linked'
+                : 'assigned',
+            updatedAt: nowDate,
+          }).catch(() => {});
+        }
+      }
+      nextTeacherId = tid;
+      summaryLabel = `Linked ${tch.roleType || 'teacher'} ${tch.nameEn || tch.nameBn} (${tch.teacherCode || tid})`;
+      await fsPatchDoc(fsAuth, 'teachers', tch.id, { ownerUid: cleanUid, updatedAt: nowDate });
+      for (const qr of allQrTokens.filter((q) => q.studentId === tch.id && q.active !== false)) {
+        await fsPatchDoc(fsAuth, 'qr_tokens', qr.id, { ownerUid: cleanUid, updatedAt: nowDate });
+      }
+    }
+  }
+
+  const hasAnyLink = Boolean(nextTeacherId || nextStudentId || nextStudentIds.length > 0);
+  const nextAssignmentStatus = hasAnyLink
+    ? 'linked'
+    : cleanRequestedRole ||
+        existingUser?.assignmentStatus === 'assigned' ||
+        ['super_admin', 'school_admin'].includes(targetRole) ||
+        targetRole !== 'student'
+      ? 'assigned'
+      : 'pending';
+
+  const cleanUser = buildCleanUserDoc(existingUser, {
+    uid: cleanUid,
+    displayName:
+      existingUser?.displayName ||
+      authUser?.displayName ||
+      displayNameHint ||
+      (resolvedEmail ? resolvedEmail.split('@')[0] : 'School User'),
+    email: resolvedEmail,
+    role: targetRole,
+    assignmentStatus: nextAssignmentStatus,
+    isPrimarySuperAdmin: targetIsPrimary,
+    accountStatus: targetIsPrimary
+      ? 'active'
+      : authUser?.disabled
+        ? 'disabled'
+        : existingUser?.accountStatus === 'disabled'
+          ? 'disabled'
+          : 'active',
+    emailVerified:
+      typeof authUser?.emailVerified === 'boolean'
+        ? authUser.emailVerified
+        : Boolean(existingUser?.emailVerified),
+    providerId: String(
+      authUser?.providerUserInfo?.[0]?.providerId || existingUser?.providerId || 'password'
+    ),
+    lastLoginAt: existingUser?.lastLoginAt || toIsoMaybe(authUser?.lastLoginAt) || '',
+    linkedStudentId: nextStudentId,
+    linkedStudentIds: nextStudentIds,
+    linkedTeacherId: nextTeacherId,
+    createdAt: existingUser?.createdAt || toIsoMaybe(authUser?.createdAt) || nowDate,
+    updatedAt: nowDate,
+  });
+
+  await fsSetDoc(fsAuth, 'users', cleanUid, cleanUser);
+
+  const willBeAdmin = cleanUser.role === 'school_admin' || cleanUser.role === 'super_admin';
+  if (willBeAdmin) {
+    const existingAdmin = await fsGetDoc(fsAuth, 'admins', cleanUid).catch(() => null);
+    await fsSetDoc(fsAuth, 'admins', cleanUid, {
+      uid: cleanUid,
+      email: cleanUser.email,
+      role: cleanUser.role,
+      createdAt: toFirestoreTimestampDate(existingAdmin?.createdAt || cleanUser.createdAt, nowDate),
+    });
+  } else {
+    await fsDeleteDoc(fsAuth, 'admins', cleanUid).catch(() => {});
+  }
+
+  await fsSetDoc(fsAuth, 'audit_logs', `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, {
+    action:
+      cleanSelection === 'none' || cleanSelection.startsWith('unlink_stu:')
+        ? 'DISCONNECT_USER_PROFILE'
+        : 'LINK_USER_PROFILE',
+    module: 'users',
+    targetId: cleanUid,
+    summary: `${cleanUser.email}: ${summaryLabel}`.slice(0, 500),
+    actorUid: caller.uid,
+    actorEmail: caller.email || '',
+    actorRole: caller.role || 'school_admin',
+    createdAt: nowDate,
+  }).catch(() => {});
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      serverSynced: true,
+      user: {
+        ...cleanUser,
+        createdAt: cleanUser.createdAt.toISOString(),
+        updatedAt: cleanUser.updatedAt.toISOString(),
+      },
+    },
+  };
+}
+
+export async function createUserWithSync(
+  env = {},
+  caller,
+  { identifier = '', password = '', displayName = '', role = 'teacher', linkSelection = 'none', uid: providedUid = '' }
+) {
+  const cleanRole = String(role || 'teacher').trim();
+  if (!ALLOWED_USER_ROLES.has(cleanRole)) {
+    return { status: 400, body: { error: 'Invalid role selected.' } };
+  }
+  if (cleanRole === 'super_admin' && !caller.isPrimarySuperAdmin) {
+    return { status: 403, body: { error: 'Only Primary Super Admin can create a Super Admin user.' } };
+  }
+
+  const { email, userId } = normalizePortalIdentifierEmail(identifier);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { status: 400, body: { error: 'Valid Email or User ID is required.' } };
+  }
+  if (!isProfileSelectionCompatibleWithRole(cleanRole, linkSelection)) {
+    return { status: 400, body: { error: `Selected profile type is incompatible with role "${cleanRole}".` } };
+  }
+
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') {
+    return {
+      status: 200,
+      body: { ok: false, fallbackToClientAuth: true, reason: 'service_account_not_configured' },
+    };
+  }
+
+  const existingUsers = await fsListCollection(fsAuth, 'users', 1500).catch(() => []);
+  const dupEmailUser = existingUsers.find(
+    (u) => String(u.email || '').trim().toLowerCase() === email.toLowerCase() && (u.uid || u.id) !== providedUid
+  );
+  if (dupEmailUser) {
+    return { status: 409, body: { error: 'An account with this Email / User ID already exists.' } };
+  }
+
+  let uid = String(providedUid || '').trim();
+  const cleanName = String(displayName || userId || email.split('@')[0] || 'School User').trim().slice(0, 160);
+
+  if (!uid) {
+    if (!password || String(password).length < 6) {
+      return { status: 400, body: { error: 'Password must be at least 6 characters.' } };
+    }
+    const createdAuth = await createFirebaseAuthUser(env, {
+      email,
+      password,
+      displayName: cleanName,
+    });
+    if (!createdAuth.ok) {
+      if (createdAuth.skipped) {
+        return {
+          status: 200,
+          body: { ok: false, fallbackToClientAuth: true, reason: createdAuth.reason },
+        };
+      }
+      const errCode = String(createdAuth.error || '');
+      const status = errCode.includes('EMAIL_EXISTS') ? 409 : 400;
+      return { status, body: { error: errCode } };
+    }
+    uid = createdAuth.uid;
+  }
+
+  const nowDate = new Date();
+  const baseUser = buildCleanUserDoc(null, {
+    uid,
+    userId: userId.slice(0, 80),
+    displayName: cleanName,
+    email,
+    role: cleanRole,
+    assignmentStatus: 'assigned',
+    isPrimarySuperAdmin: false,
+    accountStatus: 'active',
+    emailVerified: false,
+    providerId: 'password',
+    createdAt: nowDate,
+    updatedAt: nowDate,
+  });
+  await fsSetDoc(fsAuth, 'users', uid, baseUser);
+
+  if (cleanRole === 'school_admin' || cleanRole === 'super_admin') {
+    await fsSetDoc(fsAuth, 'admins', uid, {
+      uid,
+      email: baseUser.email,
+      role: cleanRole,
+      createdAt: nowDate,
+    });
+  }
+
+  await fsSetDoc(fsAuth, 'audit_logs', `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, {
+    action: 'CREATE_FIREBASE_USER',
+    module: 'users',
+    targetId: uid,
+    summary: `Created Firebase user ${baseUser.email} (${cleanRole})`.slice(0, 500),
+    actorUid: caller.uid,
+    actorEmail: caller.email || '',
+    actorRole: caller.role || 'school_admin',
+    createdAt: nowDate,
+  }).catch(() => {});
+
+  if (linkSelection && linkSelection !== 'none') {
+    return linkUserProfileWithSync(env, caller, {
+      uid,
+      selection: linkSelection,
+      role: cleanRole,
+      emailHint: email,
+      displayNameHint: cleanName,
+    });
+  }
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      serverSynced: true,
+      user: {
+        ...baseUser,
+        createdAt: baseUser.createdAt.toISOString(),
+        updatedAt: baseUser.updatedAt.toISOString(),
+      },
+    },
+  };
+}
+
+export async function setUserPermissionsWithSync(
+  env = {},
+  caller,
+  { targetUid, allow = [], deny = [] }
+) {
+  const cleanTargetUid = String(targetUid || '').trim();
+  if (!cleanTargetUid) {
+    return { status: 400, body: { error: 'Valid target user ID is required.' } };
+  }
+  if (cleanTargetUid === caller.uid) {
+    return { status: 403, body: { error: 'Users cannot modify their own permissions.' } };
+  }
+  if (Array.isArray(allow) && allow.some((k) => String(k || '').trim() === 'system_settings')) {
+    return { status: 403, body: { error: 'system_settings is reserved strictly for Primary Super Admin.' } };
+  }
+
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') {
+    return {
+      status: 200,
+      body: { ok: false, fallbackToClient: true, reason: 'service_account_not_configured' },
+    };
+  }
+
+  const [targetUser, settingsDoc] = await Promise.all([
+    fsGetDoc(fsAuth, 'users', cleanTargetUid).catch(() => null),
+    fsGetDoc(fsAuth, 'school_settings', 'main').catch(() => null),
+  ]);
+
+  const superAdminEmail = getSuperAdminEmail(env);
+  const targetIsPrimary = Boolean(
+    targetUser?.isPrimarySuperAdmin ||
+      (superAdminEmail && String(targetUser?.email || '').toLowerCase() === superAdminEmail)
+  );
+  if (targetIsPrimary) {
+    return { status: 403, body: { error: 'Primary Super Admin permissions cannot be modified.' } };
+  }
+  if (targetUser?.role === 'super_admin' && !caller.isPrimarySuperAdmin) {
+    return { status: 403, body: { error: 'Only Primary Super Admin can modify Super Admin permissions.' } };
+  }
+
+  const cleanAllow = Array.from(
+    new Set(
+      (Array.isArray(allow) ? allow : [])
+        .map((k) => String(k || '').trim())
+        .filter((k) => k !== 'system_settings' && ALL_MANAGEABLE_PERMISSIONS.has(k))
+    )
+  );
+  const cleanDeny = Array.from(
+    new Set(
+      (Array.isArray(deny) ? deny : [])
+        .map((k) => String(k || '').trim())
+        .filter((k) => k !== 'system_settings' && ALL_MANAGEABLE_PERMISSIONS.has(k) && !cleanAllow.includes(k))
+    )
+  );
+
+  // School Admin can never grant a permission they don't hold themselves
+  if (!caller.isPrimarySuperAdmin) {
+    const callerRolePerms = Array.isArray(settingsDoc?.rolePermissions?.[caller.role])
+      ? settingsDoc.rolePermissions[caller.role]
+      : DEFAULT_ROLE_PERMS_SERVER[caller.role] || [];
+    const callerOverrides = settingsDoc?.userPermissionOverrides?.[caller.uid] || {};
+    const callerSet = new Set(callerRolePerms.filter((k) => k !== 'system_settings'));
+    if (Array.isArray(callerOverrides.allow)) {
+      callerOverrides.allow.forEach((k) => {
+        if (k !== 'system_settings') callerSet.add(k);
+      });
+    }
+    if (Array.isArray(callerOverrides.deny)) {
+      callerOverrides.deny.forEach((k) => callerSet.delete(k));
+    }
+    const unauthorized = cleanAllow.filter((k) => !callerSet.has(k));
+    if (unauthorized.length > 0) {
+      return {
+        status: 403,
+        body: { error: `School Admin cannot grant unheld permission(s): ${unauthorized.join(', ')}` },
+      };
+    }
+  }
+
+  const currentOverrides =
+    settingsDoc?.userPermissionOverrides && typeof settingsDoc.userPermissionOverrides === 'object'
+      ? { ...settingsDoc.userPermissionOverrides }
+      : {};
+  if (cleanAllow.length === 0 && cleanDeny.length === 0) {
+    delete currentOverrides[cleanTargetUid];
+  } else {
+    currentOverrides[cleanTargetUid] = { allow: cleanAllow, deny: cleanDeny };
+  }
+
+  const nowDate = new Date();
+  await fsPatchDoc(fsAuth, 'school_settings', 'main', {
+    userPermissionOverrides: currentOverrides,
+    updatedBy: caller.uid,
+    updatedAt: nowDate,
+  });
+
+  await fsSetDoc(fsAuth, 'audit_logs', `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, {
+    action: 'UPDATE_USER_PERMISSIONS',
+    module: 'users',
+    targetId: cleanTargetUid,
+    summary: `Updated permissions for ${targetUser?.email || cleanTargetUid}: +[${cleanAllow.join(',')}] -[${cleanDeny.join(',')}]`.slice(0, 500),
+    actorUid: caller.uid,
+    actorEmail: caller.email || '',
+    actorRole: caller.role || 'school_admin',
+    createdAt: nowDate,
+  }).catch(() => {});
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      serverSynced: true,
+      targetUid: cleanTargetUid,
+      userPermissionOverrides: currentOverrides,
+    },
+  };
+}
+
+export async function deleteUserWithSync(env = {}, caller, { uid, deleteAuth = false }) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    return { status: 400, body: { error: 'Valid user UID is required.' } };
+  }
+  if (cleanUid === caller.uid) {
+    return { status: 400, body: { error: 'You cannot delete your own account.' } };
+  }
+
+  const fsAuth = await resolveFirestoreAuth(env, caller.idToken);
+  if (!fsAuth || fsAuth.mode !== 'service_account') {
+    return {
+      status: 200,
+      body: { ok: false, fallbackToClient: true, reason: 'service_account_not_configured' },
+    };
+  }
+
+  const targetUser = await fsGetDoc(fsAuth, 'users', cleanUid).catch(() => null);
+  const superAdminEmail = getSuperAdminEmail(env);
+  const targetIsPrimary = Boolean(
+    targetUser?.isPrimarySuperAdmin ||
+      (superAdminEmail && String(targetUser?.email || '').toLowerCase() === superAdminEmail)
+  );
+  if (targetIsPrimary || targetUser?.role === 'super_admin') {
+    return { status: 403, body: { error: 'Super Admin accounts cannot be deleted.' } };
+  }
+
+  const nowDate = new Date();
+  const [allStudents, allTeachers, allQrTokens, settingsDoc] = await Promise.all([
+    fsListCollection(fsAuth, 'students', 1500).catch(() => []),
+    fsListCollection(fsAuth, 'teachers', 1000).catch(() => []),
+    fsListCollection(fsAuth, 'qr_tokens', 2000).catch(() => []),
+    fsGetDoc(fsAuth, 'school_settings', 'main').catch(() => null),
+  ]);
+
+  for (const stu of allStudents) {
+    if (
+      stu.id === targetUser?.linkedStudentId ||
+      (Array.isArray(targetUser?.linkedStudentIds) && targetUser.linkedStudentIds.includes(stu.id)) ||
+      stu.ownerUid === cleanUid ||
+      stu.parentUid === cleanUid
+    ) {
+      const patch = { updatedAt: nowDate };
+      if (stu.ownerUid === cleanUid) patch.ownerUid = '';
+      if (stu.parentUid === cleanUid) patch.parentUid = '';
+      await fsPatchDoc(fsAuth, 'students', stu.id, patch).catch(() => {});
+    }
+  }
+  for (const tch of allTeachers) {
+    if (tch.id === targetUser?.linkedTeacherId || tch.ownerUid === cleanUid) {
+      await fsPatchDoc(fsAuth, 'teachers', tch.id, { ownerUid: '', updatedAt: nowDate }).catch(() => {});
+    }
+  }
+  for (const qr of allQrTokens) {
+    if (qr.ownerUid === cleanUid) {
+      await fsPatchDoc(fsAuth, 'qr_tokens', qr.id, { ownerUid: '', updatedAt: nowDate }).catch(() => {});
+    }
+  }
+
+  if (settingsDoc?.userPermissionOverrides && settingsDoc.userPermissionOverrides[cleanUid]) {
+    const nextOverrides = { ...settingsDoc.userPermissionOverrides };
+    delete nextOverrides[cleanUid];
+    await fsPatchDoc(fsAuth, 'school_settings', 'main', {
+      userPermissionOverrides: nextOverrides,
+      updatedBy: caller.uid,
+      updatedAt: nowDate,
+    }).catch(() => {});
+  }
+
+  await fsDeleteDoc(fsAuth, 'admins', cleanUid).catch(() => {});
+  await fsDeleteDoc(fsAuth, 'users', cleanUid).catch(() => {});
+
+  let authDeleted = false;
+  if (deleteAuth) {
+    const authDel = await deleteFirebaseAuthUser(env, cleanUid);
+    authDeleted = Boolean(authDel.ok);
+  }
+
+  await fsSetDoc(fsAuth, 'audit_logs', `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, {
+    action: 'DELETE_USER',
+    module: 'users',
+    targetId: cleanUid,
+    summary: `Deleted user ${targetUser?.email || cleanUid} (${targetUser?.role || 'unknown'})`.slice(0, 500),
+    actorUid: caller.uid,
+    actorEmail: caller.email || '',
+    actorRole: caller.role || 'school_admin',
+    createdAt: nowDate,
+  }).catch(() => {});
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      serverSynced: true,
+      uid: cleanUid,
+      authDeleted,
+    },
+  };
+}
+
+export async function syncAllFirebaseUsersToFirestore(env = {}, callerIdToken = '') {
+  const fsAuth = await resolveFirestoreAuth(env, callerIdToken);
+  const superAdminEmail = getSuperAdminEmail(env);
+  const fsUsers = fsAuth ? await fsListCollection(fsAuth, 'users', 1500).catch(() => []) : [];
+  const authRes = await listFirebaseAuthUsers(env);
+
+  const byUid = new Map();
+  fsUsers.forEach((docItem) => {
+    const uid = String(docItem.uid || docItem.id || '').trim();
+    if (!uid) return;
+    const email = String(docItem.email || '').trim();
+    const isPrimary = Boolean(
+      docItem.isPrimarySuperAdmin || (superAdminEmail && email.toLowerCase() === superAdminEmail)
+    );
+    byUid.set(uid, {
+      ...docItem,
+      uid,
+      firestoreSynced: true,
+      assignmentStatus: computeUserAssignmentStatus(docItem, isPrimary),
+    });
+  });
+
+  let syncedCount = 0;
+  if (authRes.available) {
+    const nowDate = new Date();
+    for (const au of authRes.users) {
+      const uid = String(au.localId || '').trim();
+      if (!uid) continue;
+      const email = String(au.email || '').trim();
+      const isPrimary = Boolean(superAdminEmail && email.toLowerCase() === superAdminEmail);
+      const existing = byUid.get(uid);
+      const providerId = String(au.providerUserInfo?.[0]?.providerId || existing?.providerId || 'password');
+      const emailVerified = Boolean(au.emailVerified);
+      const accountStatus = isPrimary
+        ? 'active'
+        : au.disabled
+          ? 'disabled'
+          : existing?.accountStatus === 'disabled'
+            ? 'disabled'
+            : 'active';
+      const lastLoginAt = toIsoMaybe(au.lastLoginAt) || existing?.lastLoginAt || '';
+      const createdAt = existing?.createdAt || toIsoMaybe(au.createdAt) || nowDate;
+      const displayName = String(
+        existing?.displayName || au.displayName || (email ? email.split('@')[0] : uid)
+      ).slice(0, 160);
+      // Security: Never auto-grant super_admin/school_admin from Auth presence alone
+      const role = isPrimary
+        ? 'super_admin'
+        : String(existing?.role || 'student');
+      const assignmentStatus = existing
+        ? computeUserAssignmentStatus({ ...existing, role }, isPrimary)
+        : isPrimary
+          ? 'assigned'
+          : 'pending';
+
+      const needsCreate = !existing;
+      const needsSync =
+        needsCreate ||
+        existing.email !== email ||
+        existing.emailVerified !== emailVerified ||
+        existing.accountStatus !== accountStatus ||
+        Boolean(existing.isPrimarySuperAdmin) !== isPrimary ||
+        (lastLoginAt && existing.lastLoginAt !== lastLoginAt) ||
+        (isPrimary && existing.role !== 'super_admin') ||
+        existing.assignmentStatus !== assignmentStatus;
+
+      if (fsAuth && fsAuth.mode === 'service_account' && needsSync) {
+        const nextDoc = buildCleanUserDoc(existing, {
+          uid,
+          displayName: displayName || 'School User',
+          email: email || `${uid}@portal.local`,
+          role,
+          assignmentStatus,
+          isPrimarySuperAdmin: isPrimary,
+          accountStatus,
+          emailVerified,
+          providerId,
+          lastLoginAt,
+          createdAt,
+          updatedAt: nowDate,
+        });
+        await fsSetDoc(fsAuth, 'users', uid, nextDoc).catch(() => {});
+        if (isPrimary) {
+          await fsSetDoc(fsAuth, 'admins', uid, {
+            uid,
+            email: nextDoc.email,
+            role: 'super_admin',
+            createdAt: toFirestoreTimestampDate(existing?.createdAt, nowDate),
+          }).catch(() => {});
+        }
+        byUid.set(uid, {
+          ...nextDoc,
+          firestoreSynced: true,
+          createdAt: nextDoc.createdAt.toISOString(),
+          updatedAt: nextDoc.updatedAt.toISOString(),
+        });
+        syncedCount += 1;
+      } else if (needsCreate) {
+        byUid.set(uid, {
+          uid,
+          displayName: displayName || 'Pending User',
+          email: email || `${uid}@portal.local`,
+          role,
+          assignmentStatus,
+          isPrimarySuperAdmin: isPrimary,
+          accountStatus,
+          emailVerified,
+          providerId,
+          lastLoginAt,
+          linkedStudentId: '',
+          linkedStudentIds: [],
+          linkedTeacherId: '',
+          firestoreSynced: false,
+          createdAt: toIsoMaybe(au.createdAt) || nowDate.toISOString(),
+          updatedAt: nowDate.toISOString(),
+        });
+      }
+    }
+  }
+
+  const users = Array.from(byUid.values()).sort((a, b) => {
+    const aPrim = a.isPrimarySuperAdmin ? 1 : 0;
+    const bPrim = b.isPrimarySuperAdmin ? 1 : 0;
+    if (aPrim !== bPrim) return bPrim - aPrim;
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+  });
+
+  return {
+    authSyncAvailable: authRes.available,
+    authSyncReason: authRes.available ? undefined : authRes.reason,
+    authSyncError: authRes.error,
+    syncedCount,
+    totalAuthUsers: authRes.available ? authRes.users.length : users.length,
+    users,
+  };
 }
 
 // ---------------------------------------------------------------------------

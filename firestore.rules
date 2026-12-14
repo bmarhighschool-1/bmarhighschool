@@ -31,48 +31,84 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
+    function userDocData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function userRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      return userDocData().role;
+    }
+
+    function isAccountActive() {
+      return !userExists() ||
+        !('accountStatus' in userDocData()) ||
+        userDocData().accountStatus != 'disabled' ||
+        (userDocData().role == 'super_admin' && ('isPrimarySuperAdmin' in userDocData()) && userDocData().isPrimarySuperAdmin == true);
+    }
+
+    function adminExists() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function adminDocData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isPrimarySuperAdmin() {
+      return isSignedIn() && isAccountActive() && (
+        request.auth.token.super_admin == true ||
+        (
+          userExists() &&
+          userRole() == 'super_admin' &&
+          (!('isPrimarySuperAdmin' in userDocData()) || userDocData().isPrimarySuperAdmin == true)
+        ) ||
+        (
+          adminExists() &&
+          'role' in adminDocData() &&
+          adminDocData().role == 'super_admin'
+        )
+      );
     }
 
     function isSuperAdmin() {
-      return isSignedIn() && (
-        (request.auth.token.email_verified == true && request.auth.token.super_admin == true) ||
-        (userExists() && userRole() == 'super_admin')
+      return isPrimarySuperAdmin() || (
+        isSignedIn() && isAccountActive() && (
+          userExists() && userRole() == 'super_admin'
+        )
       );
     }
 
     function isAdmin() {
       return isSuperAdmin() || (
-        isSignedIn() && (
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-          (userExists() && userRole() in ['super_admin', 'school_admin'])
+        isSignedIn() && isAccountActive() && (
+          (userExists() && userRole() in ['super_admin', 'school_admin']) ||
+          (!userExists() && adminExists())
         )
       );
     }
 
     function isHeadTeacherOrAdmin() {
-      return isAdmin() || (isSignedIn() && userExists() && userRole() == 'head_teacher');
+      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() == 'head_teacher');
     }
 
     function isTeacherOrAbove() {
-      return isAdmin() || (isSignedIn() && userExists() && userRole() in ['head_teacher', 'teacher']);
+      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() in ['head_teacher', 'teacher']);
     }
 
     function isAccountantOrAbove() {
-      return isAdmin() || (isSignedIn() && userExists() && userRole() in ['head_teacher', 'accountant']);
+      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() in ['head_teacher', 'accountant']);
     }
 
     function isFeeCollectorOrAbove() {
-      return isAdmin() || (isSignedIn() && userExists() && userRole() in ['head_teacher', 'accountant', 'receptionist']);
+      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() in ['head_teacher', 'accountant', 'receptionist']);
     }
 
     function isStaff() {
-      return isAdmin() || (isSignedIn() && userExists() && userRole() in ['head_teacher', 'teacher', 'accountant', 'receptionist']);
+      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() in ['head_teacher', 'teacher', 'staff', 'accountant', 'receptionist']);
     }
 
     function isScannerOrStaff() {
-      return isStaff() || (isSignedIn() && userExists() && userRole() == 'scanner');
+      return isStaff() || (isSignedIn() && isAccountActive() && userExists() && userRole() == 'scanner');
     }
 
     function isLinkedParentOf(sid) {
@@ -105,23 +141,39 @@ service cloud.firestore {
       );
     }
 
+    function isValidDateOrTs(val) {
+      return val is timestamp || (val is string && val.size() >= 8 && val.size() <= 40);
+    }
+
     // Validation Blueprints
     function isValidAdminRecord(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
         isValidId(data.uid) &&
         isValidReqStr(data, 'email', 3, 200) &&
-        data.createdAt is timestamp;
+        (!('role' in data) || data.role in ['super_admin', 'school_admin']) &&
+        isValidDateOrTs(data.createdAt);
     }
 
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'userId', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl', 'messengerId', 'pushTokens', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'userId', 'displayName', 'email', 'role', 'assignmentStatus', 'isPrimarySuperAdmin',
+          'accountStatus', 'emailVerified', 'providerId', 'lastLoginAt',
+          'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl',
+          'messengerId', 'pushTokens', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.uid) &&
         isValidOptStr(data, 'userId', 80) &&
         isValidReqStr(data, 'displayName', 1, 160) &&
         isValidReqStr(data, 'email', 3, 200) &&
-        data.role in ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist', 'student', 'parent', 'scanner'] &&
+        data.role in ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'staff', 'accountant', 'receptionist', 'student', 'parent', 'scanner'] &&
+        (!('assignmentStatus' in data) || data.assignmentStatus in ['pending', 'assigned', 'linked']) &&
+        (!('isPrimarySuperAdmin' in data) || data.isPrimarySuperAdmin is bool) &&
+        (!('accountStatus' in data) || data.accountStatus in ['active', 'disabled']) &&
+        (!('emailVerified' in data) || data.emailVerified is bool) &&
+        isValidOptStr(data, 'providerId', 60) &&
+        (!('lastLoginAt' in data) || isValidDateOrTs(data.lastLoginAt)) &&
         isValidOptStr(data, 'linkedStudentId', 128) &&
         (!('linkedStudentIds' in data) || (
           data.linkedStudentIds is list &&
@@ -136,8 +188,8 @@ service cloud.firestore {
           data.pushTokens.size() <= 10 &&
           (data.pushTokens.size() == 0 || (data.pushTokens[0] is string && data.pushTokens[0].size() <= 1000))
         )) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        isValidDateOrTs(data.createdAt) &&
+        isValidDateOrTs(data.updatedAt);
     }
 
     function isValidSchoolSettings(data) {
@@ -236,7 +288,7 @@ service cloud.firestore {
         (!('rolePermissions' in data) || (
           data.rolePermissions is map &&
           data.rolePermissions.keys().hasOnly([
-            'super_admin', 'school_admin', 'head_teacher', 'teacher',
+            'super_admin', 'school_admin', 'head_teacher', 'teacher', 'staff',
             'accountant', 'receptionist', 'student', 'parent', 'scanner'
           ])
         )) &&
@@ -244,6 +296,34 @@ service cloud.firestore {
           data.userPermissionOverrides is map &&
           data.userPermissionOverrides.size() <= 200
         )) &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolSummary(data) {
+      return data.keys().hasAll([
+          'totalStudents', 'activeStudents', 'totalTeachers', 'activeTeachers',
+          'totalClasses', 'classList', 'publishedNoticesCount', 'activeBannersCount',
+          'todayDate', 'todayAttendanceCount', 'todayEvaluationsCount', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'totalStudents', 'activeStudents', 'totalTeachers', 'activeTeachers',
+          'totalClasses', 'classList', 'publishedNoticesCount', 'activeBannersCount',
+          'todayDate', 'todayAttendanceCount', 'todayEvaluationsCount', 'syncedAt',
+          'updatedBy', 'updatedAt'
+        ]) &&
+        data.totalStudents is number && data.totalStudents >= 0 && data.totalStudents <= 100000 &&
+        data.activeStudents is number && data.activeStudents >= 0 && data.activeStudents <= 100000 &&
+        data.totalTeachers is number && data.totalTeachers >= 0 && data.totalTeachers <= 20000 &&
+        data.activeTeachers is number && data.activeTeachers >= 0 && data.activeTeachers <= 20000 &&
+        data.totalClasses is number && data.totalClasses >= 0 && data.totalClasses <= 100 &&
+        data.classList is list && data.classList.size() <= 40 &&
+        data.publishedNoticesCount is number && data.publishedNoticesCount >= 0 && data.publishedNoticesCount <= 50000 &&
+        data.activeBannersCount is number && data.activeBannersCount >= 0 && data.activeBannersCount <= 1000 &&
+        isValidReqStr(data, 'todayDate', 4, 20) &&
+        data.todayAttendanceCount is number && data.todayAttendanceCount >= 0 && data.todayAttendanceCount <= 200000 &&
+        data.todayEvaluationsCount is number && data.todayEvaluationsCount >= 0 && data.todayEvaluationsCount <= 200000 &&
+        isValidOptStr(data, 'syncedAt', 40) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -672,13 +752,36 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isTargetPrimarySuperAdminInUsers(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) &&
+        'isPrimarySuperAdmin' in get(/databases/$(database)/documents/users/$(uid)).data &&
+        get(/databases/$(database)/documents/users/$(uid)).data.isPrimarySuperAdmin == true;
+    }
+
     // 1. Admins
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isAdmin() || (isSignedIn() && request.auth.uid == adminId));
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(adminId) && isValidAdminRecord(incoming()) && incoming().uid == adminId && incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if isSuperAdmin() && isValidId(adminId);
+      allow create: if isAdmin() &&
+        isValidId(adminId) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().createdAt == request.time &&
+        (!('role' in incoming()) || incoming().role != 'super_admin' || isPrimarySuperAdmin());
+      allow update: if isAdmin() &&
+        isValidId(adminId) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminId &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt || (!(existing().createdAt is timestamp) && incoming().createdAt is timestamp)) &&
+        (!('role' in incoming()) || incoming().role != 'super_admin' || isPrimarySuperAdmin()) &&
+        (!('role' in existing()) || existing().role != 'super_admin' || isPrimarySuperAdmin()) &&
+        (!isTargetPrimarySuperAdminInUsers(adminId) || isPrimarySuperAdmin());
+      allow delete: if isAdmin() &&
+        isValidId(adminId) &&
+        adminId != request.auth.uid &&
+        (!('role' in existing()) || existing().role != 'super_admin' || isPrimarySuperAdmin()) &&
+        !isTargetPrimarySuperAdminInUsers(adminId);
     }
 
     function isValidSchoolMessage(data) {
@@ -729,10 +832,6 @@ service cloud.firestore {
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
-    }
-
-    function isValidDateOrTs(val) {
-      return val is timestamp || (val is string && val.size() >= 8 && val.size() <= 40);
     }
 
     function isValidGuardianMessenger(data) {
@@ -838,46 +937,100 @@ service cloud.firestore {
 
     // 2. Users (Role & Profile Registry)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && (isHeadTeacherOrAdmin() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isHeadTeacherOrAdmin();
       allow create: if isSignedIn() && isValidId(userId) && isValidUserAccount(incoming()) &&
         incoming().uid == userId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
-          (isVerified() && request.auth.uid == userId && incoming().role in ['student', 'parent'])
+          (
+            isAdmin() &&
+            (incoming().role != 'super_admin' || isPrimarySuperAdmin()) &&
+            (!('isPrimarySuperAdmin' in incoming()) || incoming().isPrimarySuperAdmin == false)
+          ) ||
+          (
+            request.auth.uid == userId &&
+            incoming().role in ['student', 'parent'] &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+            (!('isPrimarySuperAdmin' in incoming()) || incoming().isPrimarySuperAdmin == false)
+          )
         );
       allow update: if isSignedIn() && isValidId(userId) && isValidUserAccount(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
+        incoming().uid == userId &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt || (!(existing().createdAt is timestamp) && incoming().createdAt is timestamp)) &&
         incoming().updatedAt == request.time &&
         (
           (
             isAdmin() &&
-            (incoming().role != 'super_admin' || isSuperAdmin()) &&
-            (existing().role != 'super_admin' || incoming().role == 'super_admin')
+            (request.auth.uid != userId || isPrimarySuperAdmin() || !('role' in existing()) || incoming().role == existing().role) &&
+            (incoming().role != 'super_admin' || isPrimarySuperAdmin()) &&
+            (!('role' in existing()) || existing().role != 'super_admin' || (isPrimarySuperAdmin() && (!('isPrimarySuperAdmin' in existing()) || existing().isPrimarySuperAdmin != true || incoming().role == 'super_admin'))) &&
+            (!('isPrimarySuperAdmin' in existing()) || existing().isPrimarySuperAdmin != true || (
+              incoming().role == 'super_admin' &&
+              (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+              incoming().isPrimarySuperAdmin == true
+            )) &&
+            (
+              (!('isPrimarySuperAdmin' in incoming()) && !('isPrimarySuperAdmin' in existing())) ||
+              (('isPrimarySuperAdmin' in existing()) && incoming().isPrimarySuperAdmin == existing().isPrimarySuperAdmin) ||
+              (!('isPrimarySuperAdmin' in existing()) && incoming().isPrimarySuperAdmin == false)
+            )
           ) ||
           (
             request.auth.uid == userId &&
-            incoming().role == existing().role &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'pushTokens', 'messengerId', 'updatedAt'])
+            (!('role' in existing()) ? incoming().role in ['student', 'parent'] : incoming().role == existing().role) &&
+            (!('accountStatus' in incoming()) || (('accountStatus' in existing()) ? incoming().accountStatus == existing().accountStatus : incoming().accountStatus == 'active')) &&
+            (!('isPrimarySuperAdmin' in incoming()) || (('isPrimarySuperAdmin' in existing()) ? incoming().isPrimarySuperAdmin == existing().isPrimarySuperAdmin : incoming().isPrimarySuperAdmin == false)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'pushTokens', 'messengerId', 'emailVerified', 'providerId', 'lastLoginAt', 'updatedAt'])
           )
         );
       allow delete: if isAdmin() && isValidId(userId) &&
-        existing().role != 'super_admin' &&
+        (!('role' in existing()) || existing().role != 'super_admin') &&
+        (!('isPrimarySuperAdmin' in existing()) || existing().isPrimarySuperAdmin != true) &&
         request.auth.uid != userId;
     }
 
-    // 3. School Settings (Public school profile + Super Admin role permissions)
+    // 3. School Settings (Public school profile + Primary Super Admin role permissions)
     match /school_settings/{settingId} {
       allow get: if isValidId(settingId);
       allow list: if true;
       allow create: if isAdmin() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
-        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
+        (isPrimarySuperAdmin() || (!('rolePermissions' in incoming()) && !('userPermissionOverrides' in incoming())));
       allow update: if isAdmin() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
         incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
-        (isSuperAdmin() || !incoming().diff(existing()).affectedKeys().hasAny(['rolePermissions', 'userPermissionOverrides']));
+        (
+          isPrimarySuperAdmin() ||
+          (
+            !incoming().diff(existing()).affectedKeys().hasAny(['rolePermissions']) &&
+            (
+              !incoming().diff(existing()).affectedKeys().hasAny(['userPermissionOverrides']) ||
+              (
+                ('userPermissionOverrides' in incoming()) &&
+                (
+                  !('userPermissionOverrides' in existing())
+                    ? !(request.auth.uid in incoming().userPermissionOverrides)
+                    : (
+                        (!(request.auth.uid in incoming().userPermissionOverrides) && !(request.auth.uid in existing().userPermissionOverrides)) ||
+                        ((request.auth.uid in incoming().userPermissionOverrides) && (request.auth.uid in existing().userPermissionOverrides) && incoming().userPermissionOverrides[request.auth.uid] == existing().userPermissionOverrides[request.auth.uid])
+                      )
+                )
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3b. Central School Summary (Aggregate Non-PII Counts Unified Across All Portals)
+    match /school_summary/{summaryId} {
+      allow get: if isValidId(summaryId);
+      allow list: if true;
+      allow create, update: if isStaff() && isValidId(summaryId) && isValidSchoolSummary(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
@@ -979,8 +1132,10 @@ service cloud.firestore {
       allow get: if isValidId(teacherId);
       allow list: if true;
       allow create: if isHeadTeacherOrAdmin() && isValidId(teacherId) && isValidTeacherPublic(incoming()) &&
+        (!('roleType' in incoming()) || incoming().roleType != 'super_admin' || isSuperAdmin()) &&
         incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
       allow update: if isHeadTeacherOrAdmin() && isValidId(teacherId) && isValidTeacherPublic(incoming()) &&
+        (!('roleType' in incoming()) || incoming().roleType != 'super_admin' || isSuperAdmin()) &&
         incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
         (
           isAdmin() ||
@@ -998,10 +1153,12 @@ service cloud.firestore {
         isHeadTeacherOrAdmin() || resource.data.ownerUid == request.auth.uid
       );
       allow create: if isHeadTeacherOrAdmin() && isValidId(teacherId) && isValidTeacherPrivate(incoming()) &&
+        (incoming().roleType != 'super_admin' || isSuperAdmin()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(teacherId) && isValidTeacherPrivate(incoming()) &&
+        (incoming().roleType != 'super_admin' || isSuperAdmin()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
@@ -1198,10 +1355,16 @@ service cloud.firestore {
     // 15. Notification Queue
     match /notification_queue/{notifId} {
       allow get: if isValidId(notifId) && isSignedIn() && (
-        isStaff() || existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid
+        isStaff() ||
+        existing().ownerUid == request.auth.uid ||
+        existing().parentUid == request.auth.uid ||
+        ('studentId' in existing() && existing().studentId != '' && isLinkedParentOf(existing().studentId))
       );
       allow list: if isSignedIn() && (
-        isStaff() || resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid
+        isStaff() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.parentUid == request.auth.uid ||
+        ('studentId' in resource.data && resource.data.studentId != '' && isLinkedParentOf(resource.data.studentId))
       );
       allow create: if isStaff() && isValidId(notifId) && isValidNotificationQueue(incoming()) &&
         incoming().createdBy == request.auth.uid &&
@@ -1226,7 +1389,7 @@ service cloud.firestore {
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isSuperAdmin() && isValidId(logId);
+      allow delete: if isPrimarySuperAdmin() && isValidId(logId);
     }
 
     // 17. Direct & Staff Messages

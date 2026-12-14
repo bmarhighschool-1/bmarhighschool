@@ -21,9 +21,11 @@ import {
   Download,
   Loader2,
   AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
+import { isRealFacultyOrStaff } from '../lib/schoolSummary';
 import type {
   HomeBanner,
   Language,
@@ -31,6 +33,7 @@ import type {
   LibraryCategory,
   Notice,
   SchoolSettings,
+  SchoolSummary,
   StudentPublicProfile,
   TeacherPublicProfile,
   UserAccount,
@@ -42,6 +45,7 @@ interface PublicPortalProps {
   darkMode: boolean;
   onToggleDark: () => void;
   settings: SchoolSettings;
+  schoolSummary?: SchoolSummary;
   banners: HomeBanner[];
   notices: Notice[];
   studentsPublic: StudentPublicProfile[];
@@ -50,6 +54,7 @@ interface PublicPortalProps {
   user: UserAccount | null;
   isOffline: boolean;
   firebaseConfigured?: boolean;
+  firebaseSource?: 'ui_override' | 'env' | 'setup_required';
   superAdminConfigured?: boolean;
   onSignInClick?: () => Promise<string | null> | void;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
@@ -62,6 +67,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   darkMode,
   onToggleDark,
   settings,
+  schoolSummary,
   banners,
   notices,
   studentsPublic,
@@ -70,6 +76,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   user,
   isOffline,
   firebaseConfigured = true,
+  firebaseSource = 'env',
   superAdminConfigured = true,
   onSignInClick,
   onCredentialLogin,
@@ -97,6 +104,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [credLoading, setCredLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [credError, setCredError] = useState<string | null>(null);
+  const [showEmergencyRollback, setShowEmergencyRollback] = useState(false);
+  const [rollbackId, setRollbackId] = useState('superadmin@sajibmulla');
+  const [rollbackPass, setRollbackPass] = useState('');
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackMsg, setRollbackMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     if (activeBanners.length <= 1) return;
@@ -124,6 +136,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 
   const filteredTeachers = teachersPublic
+    .filter(isRealFacultyOrStaff)
     .filter((item) => {
       if (directoryRoleFilter === 'all') return true;
       return (item.roleType || 'teacher') === directoryRoleFilter;
@@ -484,29 +497,27 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalStudents')}</p>
             <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-950 dark:text-white">
-              {studentsPublic.length}
+              {schoolSummary?.totalStudents ?? studentsPublic.length}
             </p>
           </div>
           <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalTeachers')}</p>
             <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-950 dark:text-white">
-              {teachersPublic.length}
+              {schoolSummary?.totalTeachers ?? teachersPublic.filter(isRealFacultyOrStaff).length}
+            </p>
+          </div>
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalClasses')}</p>
+            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-950 dark:text-white">
+              {schoolSummary?.totalClasses ?? 10}
             </p>
           </div>
           <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {lang === 'bn' ? 'সক্রিয় নোটিশ' : 'Published Notices'}
+              {t('publishedNotices')}
             </p>
             <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-950 dark:text-white">
-              {notices.filter((n) => n.status === 'Published').length}
-            </p>
-          </div>
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {lang === 'bn' ? 'ক্যাম্পাস উপস্থিতি মোড' : 'Campus Verification'}
-            </p>
-            <p className="mt-1 text-base font-semibold text-emerald-800 dark:text-emerald-400">
-              {lang === 'bn' ? 'QR স্বয়ংক্রিয় স্ক্যান' : 'QR Entry & Exit'}
+              {schoolSummary?.publishedNoticesCount ?? notices.filter((n) => n.status === 'Published').length}
             </p>
           </div>
         </div>
@@ -1065,18 +1076,18 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <form onSubmit={handleCredSubmit} className="space-y-3.5 text-xs">
               <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
                 {lang === 'bn'
-                  ? 'প্রশাসক, শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Email অথবা User ID এবং পাসওয়ার্ড দিয়ে প্রবেশ করুন।'
-                  : 'Sign in with your Firebase Email or assigned User ID and Password.'}
+                  ? 'Super Admin (superadmin@sajibmulla), প্রশাসক, শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Username / Email অথবা User ID এবং পাসওয়ার্ড দিয়ে প্রবেশ করুন।'
+                  : 'Sign in with your Username (e.g. superadmin@sajibmulla), Firebase Email, or assigned User ID and Password.'}
               </p>
               <div>
-                <label className="block mb-1 font-medium">Email / User ID</label>
+                <label className="block mb-1 font-medium">Username / Email / User ID</label>
                 <input
                   required
                   type="text"
                   autoComplete="username"
                   value={credUserId}
                   onChange={(e) => setCredUserId(e.target.value)}
-                  placeholder="name@school.edu / STD-2026-001 / TCH-101"
+                  placeholder="superadmin@sajibmulla / name@school.edu / TCH-101"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
@@ -1117,6 +1128,165 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 {credLoading ? '...' : t('credentialLogin')}
               </button>
             </form>
+
+            {firebaseSource === 'ui_override' && (
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-xs space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEmergencyRollback((v) => !v);
+                    setRollbackMsg(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:underline"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'Firebase কাজ না করলে? (Super Admin Emergency Rollback)'
+                      : 'Locked out by custom Firebase? (Super Admin Emergency Rollback)'}
+                  </span>
+                </button>
+
+                {showEmergencyRollback && (
+                  <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-2.5">
+                    <p className="text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                      {lang === 'bn'
+                        ? 'বর্তমান SCHOOL_KV Firebase কনফিগারেশনে সমস্যা হলে Super Admin Username/Email ও পাসওয়ার্ড দিয়ে আগের কনফিগারেশন বা Cloudflare Env-এ ফিরে যান।'
+                        : 'Restore the previous working Firebase configuration or Cloudflare Env fallback using your Primary Super Admin credentials.'}
+                    </p>
+                    <input
+                      type="text"
+                      value={rollbackId}
+                      onChange={(e) => setRollbackId(e.target.value)}
+                      placeholder="superadmin@sajibmulla"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 font-mono text-[11px]"
+                    />
+                    <input
+                      type="password"
+                      value={rollbackPass}
+                      onChange={(e) => setRollbackPass(e.target.value)}
+                      placeholder={lang === 'bn' ? 'Super Admin পাসওয়ার্ড' : 'Super Admin password'}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 font-mono text-[11px]"
+                    />
+                    {rollbackMsg && (
+                      <p
+                        className={`text-[11px] font-medium ${
+                          rollbackMsg.ok
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {rollbackMsg.text}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={rollbackBusy || !rollbackPass.trim()}
+                        onClick={async () => {
+                          setRollbackBusy(true);
+                          setRollbackMsg(null);
+                          try {
+                            const r = await fetch('/api/admin/firebase-config/rollback', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                identifier: rollbackId,
+                                password: rollbackPass,
+                                mode: 'rollback',
+                              }),
+                            });
+                            const data = (await r.json()) as {
+                              ok?: boolean;
+                              error?: string;
+                              projectId?: string;
+                            };
+                            if (!r.ok || !data.ok) {
+                              setRollbackMsg({
+                                ok: false,
+                                text: data.error || 'Rollback failed.',
+                              });
+                            } else {
+                              setRollbackMsg({
+                                ok: true,
+                                text:
+                                  lang === 'bn'
+                                    ? `পুনরুদ্ধার সম্পন্ন (${data.projectId || ''})! রিলোড হচ্ছে...`
+                                    : `Restored (${data.projectId || ''})! Reloading...`,
+                              });
+                              window.setTimeout(() => window.location.reload(), 800);
+                            }
+                          } catch {
+                            setRollbackMsg({
+                              ok: false,
+                              text: 'Network error during rollback.',
+                            });
+                          } finally {
+                            setRollbackBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-amber-700 text-white font-medium hover:bg-amber-600 disabled:opacity-50 text-[11px]"
+                      >
+                        {rollbackBusy
+                          ? '...'
+                          : lang === 'bn'
+                            ? 'আগের কনফিগারেশনে ফিরুন'
+                            : 'Rollback Previous'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={rollbackBusy || !rollbackPass.trim()}
+                        onClick={async () => {
+                          setRollbackBusy(true);
+                          setRollbackMsg(null);
+                          try {
+                            const r = await fetch('/api/admin/firebase-config/rollback', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                identifier: rollbackId,
+                                password: rollbackPass,
+                                mode: 'reset_to_env',
+                              }),
+                            });
+                            const data = (await r.json()) as {
+                              ok?: boolean;
+                              error?: string;
+                              projectId?: string;
+                            };
+                            if (!r.ok || !data.ok) {
+                              setRollbackMsg({
+                                ok: false,
+                                text: data.error || 'Reset failed.',
+                              });
+                            } else {
+                              setRollbackMsg({
+                                ok: true,
+                                text:
+                                  lang === 'bn'
+                                    ? `Cloudflare Env-এ ফিরে গেছে (${data.projectId || ''})! রিলোড হচ্ছে...`
+                                    : `Restored Cloudflare Env (${data.projectId || ''})! Reloading...`,
+                              });
+                              window.setTimeout(() => window.location.reload(), 800);
+                            }
+                          } catch {
+                            setRollbackMsg({
+                              ok: false,
+                              text: 'Network error during reset.',
+                            });
+                          } finally {
+                            setRollbackBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-medium hover:bg-amber-100/60 dark:hover:bg-amber-900/40 disabled:opacity-50 text-[11px]"
+                      >
+                        {lang === 'bn' ? 'Cloudflare Env-এ ফিরুন' : 'Reset to Env'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

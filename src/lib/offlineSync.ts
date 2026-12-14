@@ -4,6 +4,7 @@ import type {
   Notice,
   QrToken,
   SchoolSettings,
+  SchoolSummary,
   StudentPublicProfile,
   TeacherPublicProfile,
 } from '../types/school';
@@ -78,6 +79,7 @@ export async function getCachedSnapshot<T>(key: string): Promise<T | null> {
 
 export async function cacheCoreSchoolData(bundle: {
   settings?: SchoolSettings | null;
+  schoolSummary?: SchoolSummary | null;
   banners?: HomeBanner[];
   notices?: Notice[];
   studentsPublic?: StudentPublicProfile[];

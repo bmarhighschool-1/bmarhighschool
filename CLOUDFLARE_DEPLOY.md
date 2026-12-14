@@ -32,7 +32,8 @@ This application is pre-configured for **no-terminal GitHub Web Upload (Drag & D
 Go to **Cloudflare Pages Project → Settings → Variables and Secrets** and configure Production values:
 
 ### Required Secrets (Encrypt / Secret type)
-- `SUPER_ADMIN_EMAIL`: Your exact Gmail address (e.g. `yourname@gmail.com`). Only this verified Google account has Primary Super Admin permissions.
+- `SUPER_ADMIN_EMAIL`: Exact Firebase Authentication email for Primary Super Admin (e.g. `superadmin@sajibmulla.com` — Firebase Auth requires a domain with a dot). Email verification is **not** required.
+- `SUPER_ADMIN_USERNAME` *(Optional)*: Login username alias (defaults to `superadmin@sajibmulla`).
 - `CONFIG_ENCRYPTION_KEY`: A long random secret passphrase used to encrypt KV-stored tokens and portal sessions.
 - `CLOUDINARY_API_SECRET`: Your Cloudinary API Secret (from Cloudinary Console → Dashboard).
 
@@ -47,11 +48,12 @@ Go to **Cloudflare Pages Project → Settings → Variables and Secrets** and co
 - `PAGE_ID`, `PAGE_ACCESS_TOKEN`, `APP_SECRET`, `VERIFY_TOKEN`
 
 ## Step 6: Configure Firebase Console
-1. **Authentication → Sign-in method**: Enable **Google** (and Email/Password if needed).
-2. **Authentication → Settings → Authorized domains**: Add your Cloudflare Pages domain (e.g. `your-app.pages.dev`).
-3. **Firestore Database → Rules**: Paste the contents of `firestore.rules` from this repository and click **Publish**.
+1. **Authentication → Sign-in method**: Enable **Email/Password** (required for Super Admin `superadmin@sajibmulla` login) and optionally **Google** for other users.
+2. **Authentication → Users → Add user**: Create the Super Admin user using the **exact same email** set in `SUPER_ADMIN_EMAIL` (e.g. `superadmin@sajibmulla.com`) and your chosen password.
+3. **Authentication → Settings → Authorized domains**: Add your Cloudflare Pages domain (e.g. `your-app.pages.dev`).
+4. **Firestore Database → Rules**: Paste the contents of `firestore.rules` from this repository and click **Publish**.
 
 ## Step 7: Retry / Re-deploy & Verify
 1. In Cloudflare Pages **Deployments**, click **Retry deployment** after adding Variables, Secrets, and `SCHOOL_KV`.
-2. Open your live `.pages.dev` URL, click **Portal Login → Sign in with Google**, and log in using the exact Gmail configured in `SUPER_ADMIN_EMAIL`.
+2. Open your live `.pages.dev` URL, click **Portal Login**, enter Username **`superadmin@sajibmulla`** and your Firebase password, and sign in.
 3. Open **Settings → System & Integrations** to check your Cloudflare checklist and click **Test Cloudinary**, and **Firebase Config** to test Firestore connectivity.

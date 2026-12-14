@@ -13,7 +13,7 @@ import {
   ClipboardCheck,
   CheckCircle2,
 } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
@@ -459,7 +459,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         photoUrl: privatePayload.photoUrl,
         cloudinaryPublicId: privatePayload.cloudinaryPublicId,
         assignedClasses,
-        status: form.status === 'Active' && form.roleType === 'scanner' ? 'Inactive' : privatePayload.status,
+        status:
+          form.status === 'Active' && (form.roleType === 'scanner' || form.roleType === 'parent')
+            ? 'Inactive'
+            : privatePayload.status,
         updatedBy: user.uid,
         updatedAt: now,
       });
@@ -761,8 +764,28 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     if (!canManageTeachers) return;
     if (item.roleType === 'super_admin' && !isSuperAdmin) return;
     try {
-      await deleteDoc(doc(db, 'teachers', item.id));
-      await deleteDoc(doc(db, 'teacher_public_profiles', item.id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'teachers', item.id));
+      batch.delete(doc(db, 'teacher_public_profiles', item.id));
+      qrTokens
+        .filter((q) => q.studentId === item.id)
+        .forEach((tok) => {
+          batch.delete(doc(db, 'qr_tokens', tok.id));
+        });
+      batch.set(doc(db, 'audit_logs', `log_del_tch_${Date.now()}`), {
+        action: 'DELETE_TEACHER',
+        module: 'teachers',
+        targetId: item.id,
+        summary: `Deleted ${item.roleType} ${item.nameEn || item.nameBn} (${item.teacherCode})`,
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: user.role,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      if (selectedTeacher?.id === item.id) {
+        setSelectedTeacher(null);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `teachers/${item.id}`);
     }

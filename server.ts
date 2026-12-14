@@ -12,7 +12,29 @@ import {
   resolveUserPermissions,
   type PermissionKey,
 } from './src/lib/permissions.ts';
-import type { SchoolSettings, UserRole } from './src/types/school.ts';
+import {
+  computeSchoolSummary,
+  isRealFacultyOrStaff,
+} from './src/lib/schoolSummary.ts';
+import type { SchoolSettings, SchoolSummary, UserRole } from './src/types/school.ts';
+import {
+  createUserWithSync,
+  deleteUserWithSync,
+  fsGetDoc,
+  fsPatchDoc,
+  linkUserProfileWithSync,
+  maskFirebaseApiKey,
+  probeFirebaseWebApiKey,
+  resolveFirestoreAuth,
+  setUserPermissionsWithSync,
+  setUserRoleWithSync,
+  summarizeFirebaseHistory,
+  syncAllFirebaseUsersToFirestore,
+  updateFirebaseAuthUserDisabled,
+  upsertSessionUserAndAdmin,
+  validateFirebaseConfigInput,
+  verifySuperAdminPassword,
+} from './functions/_lib/messengerCore.js';
 
 dotenv.config();
 
@@ -28,9 +50,15 @@ const SUPER_ADMIN_FINANCE_FILE = path.join(RUNTIME_DIR, 'super-admin-finance.enc
 const PORTAL_SNAPSHOT_FILE = path.join(RUNTIME_DIR, 'portal-snapshot.json');
 const PORTAL_PENDING_FILE = path.join(RUNTIME_DIR, 'portal-pending.json');
 const FIREBASE_OVERRIDE_FILE = path.join(RUNTIME_DIR, 'firebase-config.json');
+const FIREBASE_HISTORY_FILE = path.join(RUNTIME_DIR, 'firebase-history.enc');
+const CONFIG_AUDIT_FILE = path.join(RUNTIME_DIR, 'config-audit.enc');
 
 function getSuperAdminEmail(): string {
   return String(process.env.SUPER_ADMIN_EMAIL || '').trim().toLowerCase();
+}
+
+function getSuperAdminUsername(): string {
+  return String(process.env.SUPER_ADMIN_USERNAME || '').trim().toLowerCase() || 'superadmin@sajibmulla';
 }
 
 function isSuperAdminEmailConfigured(): boolean {
@@ -43,6 +71,7 @@ const STAFF_ROLES = new Set([
   'school_admin',
   'head_teacher',
   'teacher',
+  'staff',
   'accountant',
   'receptionist',
   'scanner',
@@ -74,7 +103,6 @@ const VALID_PORTAL_ROLES = new Set<PortalRole>([
 ]);
 
 function mapPortalRoleToUserRole(role: PortalRole): UserRole {
-  if (role === 'staff') return 'teacher';
   return role;
 }
 
@@ -264,6 +292,137 @@ function writeStoredIntegrations(data: IntegrationSecrets): void {
     }),
     { mode: 0o600 }
   );
+}
+
+interface LocalFirebaseSnapshot {
+  id: string;
+  config: FirebaseWebConfig;
+  source: string;
+  savedAt: string;
+  savedBy: string;
+  reason: string;
+}
+
+interface LocalConfigAuditEntry {
+  id: string;
+  action: string;
+  module: string;
+  summary: string;
+  actorUid?: string;
+  actorEmail?: string;
+  previousProjectId?: string;
+  newProjectId?: string;
+  source?: string;
+  createdAt: string;
+}
+
+function readEncryptedRuntimeJson<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as { iv: string; tag: string; data: string };
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parsed.iv, 'hex')
+    );
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'hex')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(decrypted) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeEncryptedRuntimeJson(filePath: string, value: unknown): void {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(value), 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      data: encrypted.toString('hex'),
+    }),
+    { mode: 0o600 }
+  );
+}
+
+function readLocalFirebaseHistory(): LocalFirebaseSnapshot[] {
+  const list = readEncryptedRuntimeJson<LocalFirebaseSnapshot[]>(FIREBASE_HISTORY_FILE, []);
+  return Array.isArray(list) ? list : [];
+}
+
+function pushLocalFirebaseHistory(snapshot: {
+  config: FirebaseWebConfig;
+  source: string;
+  savedBy: string;
+  reason: string;
+}): LocalFirebaseSnapshot[] {
+  const existing = readLocalFirebaseHistory();
+  const entry: LocalFirebaseSnapshot = {
+    id: `fbh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    config: snapshot.config,
+    source: snapshot.source,
+    savedAt: new Date().toISOString(),
+    savedBy: snapshot.savedBy,
+    reason: snapshot.reason,
+  };
+  const top = existing[0];
+  const sameAsTop =
+    top?.config &&
+    top.config.projectId === snapshot.config.projectId &&
+    top.config.apiKey === snapshot.config.apiKey &&
+    top.config.appId === snapshot.config.appId &&
+    (top.config.firestoreDatabaseId || '(default)') ===
+      (snapshot.config.firestoreDatabaseId || '(default)');
+  const next = sameAsTop ? [entry, ...existing.slice(1)] : [entry, ...existing];
+  if (next.length > 8) next.length = 8;
+  writeEncryptedRuntimeJson(FIREBASE_HISTORY_FILE, next);
+  return next;
+}
+
+function readLocalConfigAuditLogs(): LocalConfigAuditEntry[] {
+  const list = readEncryptedRuntimeJson<LocalConfigAuditEntry[]>(CONFIG_AUDIT_FILE, []);
+  return Array.isArray(list) ? list : [];
+}
+
+function appendLocalConfigAuditLog(entry: Omit<LocalConfigAuditEntry, 'id' | 'createdAt'>): void {
+  try {
+    const existing = readLocalConfigAuditLogs();
+    const next: LocalConfigAuditEntry[] = [
+      {
+        id: `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: String(entry.action || 'CONFIG_UPDATE').slice(0, 80),
+        module: String(entry.module || 'system_config').slice(0, 60),
+        summary: String(entry.summary || '').slice(0, 400),
+        actorUid: entry.actorUid ? String(entry.actorUid).slice(0, 128) : undefined,
+        actorEmail: entry.actorEmail ? String(entry.actorEmail).slice(0, 160) : undefined,
+        previousProjectId: entry.previousProjectId
+          ? String(entry.previousProjectId).slice(0, 128)
+          : undefined,
+        newProjectId: entry.newProjectId ? String(entry.newProjectId).slice(0, 128) : undefined,
+        source: entry.source ? String(entry.source).slice(0, 40) : undefined,
+        createdAt: new Date().toISOString(),
+      },
+      ...existing,
+    ];
+    if (next.length > 100) next.length = 100;
+    writeEncryptedRuntimeJson(CONFIG_AUDIT_FILE, next);
+  } catch {
+    // non-fatal
+  }
 }
 
 function getEffectiveIntegrations(): IntegrationSecrets {
@@ -532,6 +691,10 @@ async function verifyAuthenticatedUser(req: Request): Promise<{
   uid: string;
   email: string;
   emailVerified: boolean;
+  disabled: boolean;
+  providerId: string;
+  lastLoginAt?: string;
+  displayName: string;
   idToken: string;
 } | null> {
   const authHeader = req.headers.authorization;
@@ -553,7 +716,15 @@ async function verifyAuthenticatedUser(req: Request): Promise<{
     );
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
-      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
+      users?: {
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        disabled?: boolean;
+        displayName?: string;
+        lastLoginAt?: string;
+        providerUserInfo?: { providerId?: string }[];
+      }[];
     };
     const u = data.users?.[0];
     if (!u?.localId || !u?.email) return null;
@@ -561,6 +732,10 @@ async function verifyAuthenticatedUser(req: Request): Promise<{
       uid: u.localId,
       email: u.email,
       emailVerified: Boolean(u.emailVerified),
+      disabled: Boolean(u.disabled),
+      providerId: String(u.providerUserInfo?.[0]?.providerId || 'password'),
+      lastLoginAt: u.lastLoginAt ? new Date(Number(u.lastLoginAt)).toISOString() : undefined,
+      displayName: String(u.displayName || u.email || u.localId).trim(),
       idToken,
     };
   } catch {
@@ -578,7 +753,7 @@ async function verifySuperAdmin(req: Request): Promise<{
   }
 
   const authUser = await verifyAuthenticatedUser(req);
-  if (!authUser || !authUser.emailVerified) return null;
+  if (!authUser) return null;
 
   if (authUser.email.trim().toLowerCase() === superAdminEmail) {
     return { uid: authUser.uid, email: authUser.email };
@@ -587,41 +762,123 @@ async function verifySuperAdmin(req: Request): Promise<{
   return null;
 }
 
+function buildNodeRuntimeEnv(): Record<string, unknown> {
+  const activeFb = getActiveFirebaseConfig();
+  return {
+    ...process.env,
+    ...(activeFb.configured && activeFb.config
+      ? { FIREBASE_CONFIG_JSON: JSON.stringify(activeFb.config) }
+      : {}),
+  };
+}
+
+let liveSettingsCache: { value: Record<string, unknown> | null; fetchedAt: number } = {
+  value: null,
+  fetchedAt: 0,
+};
+
+function invalidateLiveSettingsCache(): void {
+  liveSettingsCache = { value: null, fetchedAt: 0 };
+}
+
+async function getLivePortalSettings(
+  snap: PortalSnapshot,
+  fallbackIdToken?: string
+): Promise<Record<string, unknown> | null> {
+  const now = Date.now();
+  if (!liveSettingsCache.value || now - liveSettingsCache.fetchedAt > 10_000) {
+    try {
+      const fsAuth = await resolveFirestoreAuth(buildNodeRuntimeEnv(), fallbackIdToken || '');
+      if (fsAuth) {
+        const doc = (await fsGetDoc(fsAuth, 'school_settings', 'main')) as Record<string, unknown> | null;
+        if (doc) {
+          liveSettingsCache = { value: doc, fetchedAt: now };
+        }
+      }
+    } catch {
+      // fall back to cached snapshot settings
+    }
+  }
+  if (!snap.settings && !liveSettingsCache.value) return null;
+  return {
+    ...(snap.settings || {}),
+    ...(liveSettingsCache.value || {}),
+  };
+}
+
 async function verifyStaffOrAdmin(req: Request): Promise<{
   uid: string;
   email: string;
   role: string;
+  userId?: string;
+  linkedTeacherId?: string;
+  linkedStudentIds?: string[];
+  isPrimarySuperAdmin: boolean;
+  accountStatus: 'active' | 'disabled';
+  idToken: string;
 } | null> {
   const authUser = await verifyAuthenticatedUser(req);
   if (!authUser) return null;
 
   const superAdminEmail = getSuperAdminEmail();
-  if (
-    superAdminEmail &&
-    authUser.emailVerified &&
-    authUser.email.trim().toLowerCase() === superAdminEmail
-  ) {
-    return { uid: authUser.uid, email: authUser.email, role: 'super_admin' };
+  const isPrimarySuperAdmin = Boolean(
+    superAdminEmail && authUser.email.trim().toLowerCase() === superAdminEmail
+  );
+  if (isPrimarySuperAdmin) {
+    return {
+      uid: authUser.uid,
+      email: authUser.email,
+      role: 'super_admin',
+      isPrimarySuperAdmin: true,
+      accountStatus: 'active',
+      idToken: authUser.idToken,
+    };
   }
 
-  const { config, configured } = getActiveFirebaseConfig();
-  if (!configured || !config?.projectId) return null;
-  const dbId = config.firestoreDatabaseId || '(default)';
+  if (authUser.disabled) return null;
+
   try {
-    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      config.projectId
-    )}/databases/${encodeURIComponent(dbId)}/documents/users/${encodeURIComponent(authUser.uid)}`;
-    const resp = await fetch(docUrl, {
-      headers: { Authorization: `Bearer ${authUser.idToken}` },
-    });
-    if (!resp.ok) return null;
-    const docJson = (await resp.json()) as {
-      fields?: { role?: { stringValue?: string } };
-    };
-    const rawRole = docJson.fields?.role?.stringValue || '';
-    const role = rawRole === 'super_admin' ? 'school_admin' : rawRole;
-    if (STAFF_ROLES.has(role)) {
-      return { uid: authUser.uid, email: authUser.email, role };
+    const fsAuth = await resolveFirestoreAuth(buildNodeRuntimeEnv(), authUser.idToken);
+    if (!fsAuth) return null;
+    const userDoc = (await fsGetDoc(fsAuth, 'users', authUser.uid).catch(() => null)) as Record<string, unknown> | null;
+    if (userDoc) {
+      const accountStatus = userDoc.accountStatus === 'disabled' ? 'disabled' : 'active';
+      if (accountStatus === 'disabled') return null;
+      const role = typeof userDoc.role === 'string' ? userDoc.role : '';
+      if (!STAFF_ROLES.has(role)) return null;
+      const linkedStudentIds = Array.isArray(userDoc.linkedStudentIds)
+        ? (userDoc.linkedStudentIds as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)
+        : undefined;
+      return {
+        uid: authUser.uid,
+        email: authUser.email,
+        role,
+        userId: typeof userDoc.userId === 'string' && userDoc.userId.trim() ? userDoc.userId.trim() : undefined,
+        linkedTeacherId:
+          typeof userDoc.linkedTeacherId === 'string' && userDoc.linkedTeacherId.trim()
+            ? userDoc.linkedTeacherId.trim()
+            : undefined,
+        linkedStudentIds,
+        isPrimarySuperAdmin: false,
+        accountStatus,
+        idToken: authUser.idToken,
+      };
+    }
+
+    // Fallback: check legacy/secondary admins/{uid} doc if users/{uid} missing
+    const adminDoc = (await fsGetDoc(fsAuth, 'admins', authUser.uid).catch(() => null)) as Record<string, unknown> | null;
+    if (adminDoc && adminDoc.active !== false) {
+      const adminRole = typeof adminDoc.role === 'string' ? adminDoc.role : '';
+      if (STAFF_ROLES.has(adminRole)) {
+        return {
+          uid: authUser.uid,
+          email: authUser.email,
+          role: adminRole,
+          isPrimarySuperAdmin: false,
+          accountStatus: 'active',
+          idToken: authUser.idToken,
+        };
+      }
     }
     return null;
   } catch {
@@ -673,9 +930,52 @@ interface PortalSnapshot {
   messages?: Record<string, unknown>[];
   notifications?: Record<string, unknown>[];
   libraryBooks?: Record<string, unknown>[];
+  schoolSummary?: SchoolSummary;
   messengerIdsMap?: Record<string, string>;
   pushTokensMap?: Record<string, string[]>;
   syncedAt?: string;
+}
+
+function buildServerSchoolSummary(
+  snap: PortalSnapshot,
+  fallback?: Partial<SchoolSummary>,
+  options?: { authoritativeTeachers?: boolean; authoritativeBanners?: boolean }
+): SchoolSummary {
+  const computed = computeSchoolSummary({
+    settings: snap.settings as SchoolSettings | undefined,
+    students: snap.students as Array<{ className?: string; status?: string }> | undefined,
+    teachers: snap.teachers as Array<{ roleType?: string; status?: string }> | undefined,
+    notices: snap.notices as Array<{ status?: string }> | undefined,
+    banners: snap.banners as Array<{ active?: boolean }> | undefined,
+    attendance: snap.attendance as Array<{ date?: string; eventType?: string; personType?: string }> | undefined,
+    evaluations: snap.evaluations as Array<{ date?: string }> | undefined,
+  });
+
+  const hasTeachers = Boolean(options?.authoritativeTeachers) || (snap.teachers || []).length > 0;
+  const hasBanners = Boolean(options?.authoritativeBanners) || (snap.banners || []).length > 0;
+  const fallbackTeachers = Number(fallback?.totalTeachers ?? 0);
+  const fallbackActiveTeachers = Number(fallback?.activeTeachers ?? fallbackTeachers);
+  const fallbackBanners = Number(fallback?.activeBannersCount ?? 0);
+
+  const classList = Array.from(
+    new Set([
+      ...computed.classList,
+      ...(Array.isArray(fallback?.classList) ? fallback.classList : []),
+    ])
+  ).slice(0, 40);
+
+  return {
+    ...computed,
+    totalTeachers: hasTeachers ? computed.totalTeachers : Math.max(computed.totalTeachers, fallbackTeachers),
+    activeTeachers: hasTeachers
+      ? computed.activeTeachers
+      : Math.max(computed.activeTeachers, fallbackActiveTeachers),
+    activeBannersCount: hasBanners
+      ? computed.activeBannersCount
+      : Math.max(computed.activeBannersCount, fallbackBanners),
+    classList,
+    totalClasses: Math.max(classList.length, computed.totalClasses),
+  };
 }
 
 type PendingWriteKind =
@@ -960,6 +1260,7 @@ interface ResolvedActor {
   userId?: string;
   role: UserRole;
   portalRole?: PortalRole;
+  isPrimarySuperAdmin?: boolean;
   displayName: string;
   recordId?: string;
   linkedStudentIds?: string[];
@@ -984,6 +1285,7 @@ async function resolveAnyActor(req: Request): Promise<ResolvedActor | null> {
   const snap = readPortalSnapshot();
   const portalSess = verifyPortalToken(req);
   if (portalSess) {
+    const liveSettings = await getLivePortalSettings(snap);
     const rawMappedRole = mapPortalRoleToUserRole(portalSess.role);
     const mappedRole: UserRole = rawMappedRole === 'super_admin' ? 'school_admin' : rawMappedRole;
     return {
@@ -993,29 +1295,40 @@ async function resolveAnyActor(req: Request): Promise<ResolvedActor | null> {
       userId: portalSess.userId,
       role: mappedRole,
       portalRole: portalSess.role === 'super_admin' ? 'school_admin' : portalSess.role,
+      isPrimarySuperAdmin: false,
       displayName: portalSess.displayName,
       recordId: portalSess.recordId,
       linkedStudentIds: portalSess.linkedStudentIds,
       perms: resolvePortalSessionPermissions(
         { ...portalSess, role: portalSess.role === 'super_admin' ? 'school_admin' : portalSess.role },
-        snap.settings
+        liveSettings
       ),
     };
   }
 
   const fbStaff = await verifyStaffOrAdmin(req);
   if (fbStaff) {
+    const liveSettings = await getLivePortalSettings(snap, fbStaff.idToken);
     const fbRole = (fbStaff.role || 'teacher') as UserRole;
+    const effectiveUserId = fbStaff.userId || fbStaff.email;
     return {
       kind: 'firebase',
       uid: fbStaff.uid,
       email: fbStaff.email,
-      userId: fbStaff.email,
+      userId: effectiveUserId,
       role: fbRole,
+      isPrimarySuperAdmin: fbStaff.isPrimarySuperAdmin,
       displayName: fbStaff.email,
+      recordId: fbStaff.linkedTeacherId,
+      linkedStudentIds: fbStaff.linkedStudentIds,
       perms: resolveUserPermissions(
-        { uid: fbStaff.uid, userId: fbStaff.email, role: fbRole },
-        (snap.settings || undefined) as SchoolSettings | undefined
+        {
+          uid: fbStaff.uid,
+          userId: effectiveUserId,
+          role: fbRole,
+          isPrimarySuperAdmin: fbStaff.isPrimarySuperAdmin,
+        },
+        (liveSettings || undefined) as SchoolSettings | undefined
       ),
     };
   }
@@ -1079,7 +1392,7 @@ async function requireActorPermission(
 ): Promise<ResolvedActor | null> {
   const actor = await resolveAnyActor(req);
   if (!actor) return null;
-  if (actor.role === 'super_admin') return actor;
+  if (actor.isPrimarySuperAdmin) return actor;
   if (allowedPerms.length === 0 || allowedPerms.some((p) => actor.perms.has(p))) {
     return actor;
   }
@@ -1784,6 +2097,8 @@ async function startServer(): Promise<void> {
         authenticated: false,
         emailVerified: false,
         isSuperAdmin: false,
+        isPrimarySuperAdmin: false,
+        accountStatus: 'active',
         superAdminConfigured,
         firebaseConfigured: activeFb.configured,
         firebaseSource: activeFb.source,
@@ -1792,22 +2107,318 @@ async function startServer(): Promise<void> {
     }
     const staffInfo = await verifyStaffOrAdmin(req);
     const superAdminEmail = getSuperAdminEmail();
-    const isSuperAdmin = Boolean(
+    const isPrimarySuperAdmin = Boolean(
       superAdminEmail &&
-        authUser.emailVerified &&
         authUser.email.trim().toLowerCase() === superAdminEmail
     );
+
+    const nodeEnv = buildNodeRuntimeEnv();
+    const firestoreSynced = await upsertSessionUserAndAdmin(nodeEnv, {
+      uid: authUser.uid,
+      email: authUser.email,
+      displayName: authUser.displayName,
+      emailVerified: authUser.emailVerified,
+      disabled: authUser.disabled,
+      providerId: authUser.providerId,
+      lastLoginAt: authUser.lastLoginAt,
+      role: isPrimarySuperAdmin ? 'super_admin' : staffInfo?.role || 'student',
+      isPrimarySuperAdmin,
+      idToken: authUser.idToken,
+    }).catch(() => false);
+
     res.json({
       authenticated: true,
       uid: authUser.uid,
       emailVerified: authUser.emailVerified,
-      role: isSuperAdmin ? 'super_admin' : staffInfo?.role || 'parent',
-      isSuperAdmin,
+      accountStatus: isPrimarySuperAdmin ? 'active' : authUser.disabled ? 'disabled' : staffInfo?.accountStatus || 'active',
+      providerId: authUser.providerId,
+      role: isPrimarySuperAdmin ? 'super_admin' : staffInfo?.role || 'student',
+      isSuperAdmin: isPrimarySuperAdmin,
+      isPrimarySuperAdmin,
       superAdminConfigured,
       firebaseConfigured: activeFb.configured,
       firebaseSource: activeFb.source,
-      firestoreSynced: false,
+      firestoreSynced,
     });
+  });
+
+  // Admin & Super Admin: List/sync Firebase Auth users & manage account status
+  app.get('/api/admin/users', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    const canView =
+      staff &&
+      (staff.isPrimarySuperAdmin ||
+        ['super_admin', 'school_admin', 'head_teacher'].includes(staff.role));
+    if (!canView) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    const authUser = await verifyAuthenticatedUser(req);
+    const result = await syncAllFirebaseUsersToFirestore(
+      buildNodeRuntimeEnv(),
+      authUser?.idToken || ''
+    );
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/admin/users', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    const canManage =
+      staff &&
+      (staff.isPrimarySuperAdmin || ['super_admin', 'school_admin'].includes(staff.role));
+    if (!canManage) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const authUser = await verifyAuthenticatedUser(req);
+    const nodeEnv = buildNodeRuntimeEnv();
+    const caller = {
+      uid: staff.uid,
+      email: staff.email,
+      role: staff.role,
+      isPrimarySuperAdmin: staff.isPrimarySuperAdmin,
+      idToken: authUser?.idToken || '',
+    };
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+
+    if (action === 'sync') {
+      const result = await syncAllFirebaseUsersToFirestore(nodeEnv, caller.idToken);
+      res.json({ ok: true, ...result });
+      return;
+    }
+
+    if (action === 'create_user') {
+      const result = await createUserWithSync(nodeEnv, caller, {
+        identifier:
+          typeof req.body?.identifier === 'string'
+            ? req.body.identifier
+            : typeof req.body?.email === 'string'
+              ? req.body.email
+              : '',
+        password: typeof req.body?.password === 'string' ? req.body.password : '',
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : '',
+        role: typeof req.body?.role === 'string' ? req.body.role : 'teacher',
+        linkSelection:
+          typeof req.body?.linkSelection === 'string'
+            ? req.body.linkSelection
+            : typeof req.body?.selection === 'string'
+              ? req.body.selection
+              : 'none',
+        uid: typeof req.body?.uid === 'string' ? req.body.uid : '',
+      });
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    if (action === 'set_role') {
+      const result = await setUserRoleWithSync(nodeEnv, caller, {
+        uid: req.body?.uid,
+        role: req.body?.role,
+        emailHint: typeof req.body?.email === 'string' ? req.body.email : '',
+        displayNameHint: typeof req.body?.displayName === 'string' ? req.body.displayName : '',
+      });
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    if (action === 'link_profile') {
+      const result = await linkUserProfileWithSync(nodeEnv, caller, {
+        uid: req.body?.uid,
+        selection: typeof req.body?.selection === 'string' ? req.body.selection : 'none',
+        role:
+          typeof req.body?.role === 'string'
+            ? req.body.role
+            : typeof req.body?.expectedRole === 'string'
+              ? req.body.expectedRole
+              : '',
+        emailHint: typeof req.body?.email === 'string' ? req.body.email : '',
+        displayNameHint: typeof req.body?.displayName === 'string' ? req.body.displayName : '',
+      });
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    if (action === 'set_permissions') {
+      const result = await setUserPermissionsWithSync(nodeEnv, caller, {
+        targetUid:
+          typeof req.body?.targetUid === 'string'
+            ? req.body.targetUid
+            : typeof req.body?.uid === 'string'
+              ? req.body.uid
+              : '',
+        allow: Array.isArray(req.body?.allow) ? req.body.allow : [],
+        deny: Array.isArray(req.body?.deny) ? req.body.deny : [],
+      });
+      if (result.status < 300) invalidateLiveSettingsCache();
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    if (action === 'delete_user') {
+      const result = await deleteUserWithSync(nodeEnv, caller, {
+        uid: req.body?.uid,
+        deleteAuth: req.body?.deleteAuth !== false,
+      });
+      if (result.status < 300) invalidateLiveSettingsCache();
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    if (action === 'set_status') {
+      const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+      const accountStatus = req.body?.accountStatus === 'disabled' ? 'disabled' : 'active';
+      if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+        res.status(400).json({ error: 'Valid user UID is required.' });
+        return;
+      }
+      if (uid === staff.uid) {
+        res.status(400).json({ error: 'You cannot change your own account status.' });
+        return;
+      }
+      const fsAuth = await resolveFirestoreAuth(nodeEnv, caller.idToken);
+      if (!fsAuth) {
+        res.status(503).json({ error: 'Firestore service is not configured.' });
+        return;
+      }
+      const targetUser = (await fsGetDoc(fsAuth, 'users', uid).catch(() => null)) as Record<string, unknown> | null;
+      const superAdminEmail = getSuperAdminEmail();
+      const targetIsPrimary = Boolean(
+        targetUser?.isPrimarySuperAdmin ||
+          (superAdminEmail && String(targetUser?.email || '').toLowerCase() === superAdminEmail)
+      );
+      if (targetIsPrimary) {
+        res.status(403).json({ error: 'Primary Super Admin account status cannot be modified.' });
+        return;
+      }
+      if (targetUser?.role === 'super_admin' && !staff.isPrimarySuperAdmin) {
+        res.status(403).json({ error: 'Only Primary Super Admin can modify a Super Admin account.' });
+        return;
+      }
+
+      const nowDate = new Date();
+      await fsPatchDoc(fsAuth, 'users', uid, {
+        accountStatus,
+        updatedAt: nowDate,
+      });
+      const authRes = await updateFirebaseAuthUserDisabled(
+        nodeEnv,
+        uid,
+        accountStatus === 'disabled'
+      );
+      res.json({
+        ok: true,
+        uid,
+        accountStatus,
+        authSynced: Boolean(authRes.ok),
+      });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported action.' });
+  });
+
+  // Super Admin Username + Password login via Firebase Identity Toolkit
+  app.post('/api/auth/username-login', async (req: Request, res: Response) => {
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!rawUsername || !password) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+
+    const normalizedInput = rawUsername.toLowerCase();
+    const rateKey = `username:${req.ip || 'local'}:${normalizedInput}`;
+    if (isLoginRateLimited(rateKey)) {
+      res.status(429).json({
+        error: 'Too many failed login attempts. Please wait 10 minutes before trying again.',
+      });
+      return;
+    }
+
+    const superAdminUsername = getSuperAdminUsername();
+    const superAdminEmail = getSuperAdminEmail();
+
+    if (!superAdminEmail) {
+      if (normalizedInput === superAdminUsername) {
+        res.status(503).json({
+          error: 'SUPER_ADMIN_EMAIL is not configured in server environment.',
+        });
+        return;
+      }
+      recordFailedLoginAttempt(rateKey);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    if (normalizedInput !== superAdminUsername && normalizedInput !== superAdminEmail) {
+      recordFailedLoginAttempt(rateKey);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    const activeFb = getActiveFirebaseConfig();
+    if (!activeFb.configured || !activeFb.config?.apiKey) {
+      res.status(503).json({ error: 'Firebase is not configured yet.' });
+      return;
+    }
+
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(
+          activeFb.config.apiKey
+        )}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: superAdminEmail,
+            password,
+            returnSecureToken: true,
+          }),
+        }
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        idToken?: string;
+        email?: string;
+        error?: { message?: string };
+      };
+
+      if (!resp.ok || !data?.idToken || !data?.email) {
+        recordFailedLoginAttempt(rateKey);
+        const code = String(data?.error?.message || '');
+        if (code.includes('INVALID_EMAIL')) {
+          res.status(400).json({
+            error:
+              'Firebase Authentication requires an email with a domain dot (e.g. superadmin@sajibmulla.com) in both Firebase Users and SUPER_ADMIN_EMAIL.',
+          });
+          return;
+        }
+        if (code.includes('TOO_MANY_ATTEMPTS')) {
+          res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
+          return;
+        }
+        if (code.includes('USER_DISABLED')) {
+          res.status(403).json({ error: 'This Super Admin account is disabled.' });
+          return;
+        }
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      if (data.email.trim().toLowerCase() !== superAdminEmail) {
+        recordFailedLoginAttempt(rateKey);
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        firebaseEmail: data.email.trim(),
+      });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Firebase Authentication service.' });
+    }
   });
 
   // Super Admin: Get masked integration configuration
@@ -1873,7 +2484,30 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const body = req.body as Record<string, unknown>;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const activeFbBefore = getActiveFirebaseConfig();
+    const envCfgBefore = parseFirebaseConfigFromEnv();
+    const historyKeys = readLocalFirebaseHistory()
+      .map((h) => h.config?.apiKey || '')
+      .filter(Boolean);
+    const reauthCheck = await verifySuperAdminPassword(
+      process.env,
+      typeof body.reauthPassword === 'string' ? body.reauthPassword : '',
+      [activeFbBefore.config?.apiKey || '', envCfgBefore?.apiKey || '', ...historyKeys].filter(Boolean),
+      `${req.ip || 'local'}:${admin.email.toLowerCase()}`
+    );
+    if (!reauthCheck.ok) {
+      appendLocalConfigAuditLog({
+        action: 'FAILED_PASSWORD_REAUTH',
+        module: 'integrations',
+        summary: `Rejected integration secret update (${reauthCheck.error})`,
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+      });
+      res.status(reauthCheck.status || 401).json({ ok: false, error: reauthCheck.error });
+      return;
+    }
+
     const current = readStoredIntegrations();
     const cleanStr = (v: unknown, max = 240) =>
       typeof v === 'string' ? v.trim().slice(0, max) : undefined;
@@ -1962,6 +2596,13 @@ async function startServer(): Promise<void> {
     }
 
     writeStoredIntegrations(next);
+    appendLocalConfigAuditLog({
+      action: 'UPDATE_INTEGRATION_CONFIG',
+      module: 'integrations',
+      summary: `Updated integrations (Cloudinary: ${next.cloudinaryCloudName || 'unset'})`,
+      actorUid: admin.uid,
+      actorEmail: admin.email,
+    });
 
     const eff = getEffectiveIntegrations();
     const vapid = ensureServerVapidKeys();
@@ -1996,7 +2637,45 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Super Admin: Switch or reset active Firebase Web Config
+  // Super Admin: Get Firebase config status, rollback history, and audit log
+  app.get('/api/admin/firebase-config', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({
+        error: isSuperAdminEmailConfigured()
+          ? 'Super Admin authorization required (must match SUPER_ADMIN_EMAIL).'
+          : 'SUPER_ADMIN_EMAIL is not configured in server environment.',
+        superAdminConfigured: isSuperAdminEmailConfigured(),
+      });
+      return;
+    }
+
+    const active = getActiveFirebaseConfig();
+    const envCfg = parseFirebaseConfigFromEnv();
+    const history = readLocalFirebaseHistory();
+    const auditLogs = readLocalConfigAuditLogs();
+
+    res.json({
+      ok: true,
+      configured: active.configured,
+      isCustom: active.isCustom,
+      source: active.source,
+      config: active.config,
+      activeMaskedApiKey: maskFirebaseApiKey(active.config?.apiKey || ''),
+      envConfigured: Boolean(envCfg),
+      envProjectId: envCfg?.projectId || '',
+      envFirestoreDatabaseId: envCfg?.firestoreDatabaseId || '(default)',
+      kvBound: false,
+      hasConfigEncryptionKey: Boolean(readEnvStr('CONFIG_ENCRYPTION_KEY')),
+      hasServiceAccount: Boolean(
+        readEnvStr('FIREBASE_SERVICE_ACCOUNT_JSON', 'GOOGLE_SERVICE_ACCOUNT_JSON')
+      ),
+      history: summarizeFirebaseHistory(history),
+      auditLogs: auditLogs.slice(0, 60),
+    });
+  });
+
+  // Super Admin: Switch, rollback, or reset active Firebase Web Config (requires password re-verification)
   app.post('/api/admin/firebase-config', async (req: Request, res: Response) => {
     const admin = await verifySuperAdmin(req);
     if (!admin) {
@@ -2008,49 +2687,339 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const body = req.body as Record<string, unknown>;
-    if (body.reset === true) {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const reauthPassword =
+      typeof body.reauthPassword === 'string' ? body.reauthPassword : '';
+    const action =
+      body.reset === true || body.action === 'reset'
+        ? 'reset'
+        : body.action === 'rollback'
+          ? 'rollback'
+          : 'save';
+
+    const currentActive = getActiveFirebaseConfig();
+    const envCfg = parseFirebaseConfigFromEnv();
+    const existingHistory = readLocalFirebaseHistory();
+    const reauthCheck = await verifySuperAdminPassword(
+      process.env,
+      reauthPassword,
+      [
+        currentActive.config?.apiKey || '',
+        envCfg?.apiKey || '',
+        ...existingHistory.map((h) => h.config?.apiKey || ''),
+      ].filter(Boolean),
+      `${req.ip || 'local'}:${admin.email.toLowerCase()}`
+    );
+    if (!reauthCheck.ok) {
+      appendLocalConfigAuditLog({
+        action: 'FAILED_PASSWORD_REAUTH',
+        module: 'firebase_config',
+        summary: `Rejected ${action} Firebase config change (${reauthCheck.error})`,
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        previousProjectId: currentActive.config?.projectId || '',
+        source: currentActive.source,
+      });
+      res.status(reauthCheck.status || 401).json({ ok: false, error: reauthCheck.error });
+      return;
+    }
+
+    if (action === 'reset') {
+      if (currentActive.isCustom && currentActive.config) {
+        pushLocalFirebaseHistory({
+          config: currentActive.config,
+          source: 'ui_override',
+          savedBy: admin.email,
+          reason: 'Backup before Reset to Env',
+        });
+      }
       if (fs.existsSync(FIREBASE_OVERRIDE_FILE)) {
         fs.unlinkSync(FIREBASE_OVERRIDE_FILE);
       }
       const afterReset = getActiveFirebaseConfig();
+      appendLocalConfigAuditLog({
+        action: 'RESET_FIREBASE_CONFIG',
+        module: 'firebase_config',
+        summary: `Cleared custom Firebase override (${currentActive.config?.projectId || 'none'}) → restored ${afterReset.config?.projectId || 'setup_required'} (${afterReset.source})`,
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        previousProjectId: currentActive.config?.projectId || '',
+        newProjectId: afterReset.config?.projectId || '',
+        source: afterReset.source,
+      });
       res.json({
         ok: true,
         configured: afterReset.configured,
         isCustom: afterReset.isCustom,
         source: afterReset.source,
         config: afterReset.config,
+        history: summarizeFirebaseHistory(readLocalFirebaseHistory()),
+        auditLogs: readLocalConfigAuditLogs().slice(0, 60),
       });
       return;
     }
 
-    const reqStr = (k: string, max = 300) =>
-      typeof body[k] === 'string' ? (body[k] as string).trim().slice(0, max) : '';
-
-    const candidate: FirebaseWebConfig = {
-      projectId: reqStr('projectId', 128),
-      appId: reqStr('appId', 200),
-      apiKey: reqStr('apiKey', 200),
-      authDomain: reqStr('authDomain', 200),
-      firestoreDatabaseId: reqStr('firestoreDatabaseId', 128) || '(default)',
-      storageBucket: reqStr('storageBucket', 200),
-      messagingSenderId: reqStr('messagingSenderId', 80),
-      measurementId: reqStr('measurementId', 80),
-    };
-
-    if (!candidate.projectId || !candidate.appId || !candidate.apiKey || !candidate.authDomain) {
-      res.status(400).json({
-        error: 'projectId, appId, apiKey, and authDomain are required.',
+    if (action === 'rollback') {
+      if (existingHistory.length === 0) {
+        res.status(404).json({
+          ok: false,
+          error: 'No previous Firebase configuration snapshot is available for rollback.',
+        });
+        return;
+      }
+      const requestedId = typeof body.snapshotId === 'string' ? body.snapshotId.trim() : '';
+      const targetSnapshot = requestedId
+        ? existingHistory.find((h) => h.id === requestedId)
+        : existingHistory[0];
+      if (!targetSnapshot?.config) {
+        res.status(404).json({ ok: false, error: 'Selected rollback snapshot was not found.' });
+        return;
+      }
+      const valid = validateFirebaseConfigInput(targetSnapshot.config);
+      if (!valid.ok || !valid.config) {
+        res.status(400).json({ ok: false, error: valid.error || 'Invalid snapshot config.' });
+        return;
+      }
+      const restoredConfig = valid.config;
+      if (currentActive.config) {
+        pushLocalFirebaseHistory({
+          config: currentActive.config,
+          source: currentActive.source,
+          savedBy: admin.email,
+          reason: `Backup before Rollback to ${restoredConfig.projectId}`,
+        });
+      }
+      fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+      fs.writeFileSync(FIREBASE_OVERRIDE_FILE, JSON.stringify(restoredConfig, null, 2), {
+        mode: 0o600,
+      });
+      appendLocalConfigAuditLog({
+        action: 'ROLLBACK_FIREBASE_CONFIG',
+        module: 'firebase_config',
+        summary: `Rolled back Firebase configuration from ${currentActive.config?.projectId || 'unset'} to ${restoredConfig.projectId} (DB: ${restoredConfig.firestoreDatabaseId})`,
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        previousProjectId: currentActive.config?.projectId || '',
+        newProjectId: restoredConfig.projectId,
+        source: 'ui_override',
+      });
+      res.json({
+        ok: true,
+        configured: true,
+        isCustom: true,
+        source: 'ui_override',
+        config: restoredConfig,
+        history: summarizeFirebaseHistory(readLocalFirebaseHistory()),
+        auditLogs: readLocalConfigAuditLogs().slice(0, 60),
       });
       return;
+    }
+
+    const validation = validateFirebaseConfigInput({
+      projectId: body.projectId,
+      appId: body.appId,
+      apiKey: body.apiKey,
+      authDomain: body.authDomain,
+      firestoreDatabaseId: body.firestoreDatabaseId || '(default)',
+      storageBucket: body.storageBucket || '',
+      messagingSenderId: body.messagingSenderId || '',
+      measurementId: body.measurementId || '',
+    });
+
+    if (!validation.ok || !validation.config) {
+      res.status(400).json({ ok: false, error: validation.error || 'Invalid Firebase configuration.' });
+      return;
+    }
+
+    const candidate = validation.config;
+    const probe = await probeFirebaseWebApiKey(candidate);
+    if (!probe.ok) {
+      appendLocalConfigAuditLog({
+        action: 'REJECTED_FIREBASE_CONFIG',
+        module: 'firebase_config',
+        summary: `Blocked invalid Firebase configuration for ${candidate.projectId}: ${probe.error}`,
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        previousProjectId: currentActive.config?.projectId || '',
+        newProjectId: candidate.projectId,
+        source: currentActive.source,
+      });
+      res.status(400).json({ ok: false, error: probe.error });
+      return;
+    }
+
+    if (currentActive.config) {
+      pushLocalFirebaseHistory({
+        config: currentActive.config,
+        source: currentActive.source,
+        savedBy: admin.email,
+        reason: `Backup before switching to ${candidate.projectId}`,
+      });
     }
 
     fs.mkdirSync(RUNTIME_DIR, { recursive: true });
     fs.writeFileSync(FIREBASE_OVERRIDE_FILE, JSON.stringify(candidate, null, 2), {
       mode: 0o600,
     });
+    appendLocalConfigAuditLog({
+      action: 'SAVE_FIREBASE_CONFIG',
+      module: 'firebase_config',
+      summary: `Switched Firebase configuration from ${currentActive.config?.projectId || 'unset'} to ${candidate.projectId} (DB: ${candidate.firestoreDatabaseId})`,
+      actorUid: admin.uid,
+      actorEmail: admin.email,
+      previousProjectId: currentActive.config?.projectId || '',
+      newProjectId: candidate.projectId,
+      source: 'ui_override',
+    });
 
-    res.json({ ok: true, configured: true, isCustom: true, source: 'ui_override', config: candidate });
+    res.json({
+      ok: true,
+      configured: true,
+      isCustom: true,
+      source: 'ui_override',
+      config: candidate,
+      history: summarizeFirebaseHistory(readLocalFirebaseHistory()),
+      auditLogs: readLocalConfigAuditLogs().slice(0, 60),
+    });
+  });
+
+  // Super Admin Emergency Firebase Rollback (for lockout recovery if custom override is invalid)
+  app.post('/api/admin/firebase-config/rollback', async (req: Request, res: Response) => {
+    const active = getActiveFirebaseConfig();
+    if (!active.isCustom || active.source !== 'ui_override') {
+      res.status(400).json({
+        ok: false,
+        error: 'Emergency rollback is only available when a custom Firebase override is active.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const identifier =
+      typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const mode = body.mode === 'reset_to_env' ? 'reset_to_env' : 'rollback';
+
+    const superAdminEmail = getSuperAdminEmail();
+    const superAdminUsername = getSuperAdminUsername();
+    if (!superAdminEmail) {
+      res.status(503).json({
+        ok: false,
+        error: 'SUPER_ADMIN_EMAIL is not configured in server environment.',
+      });
+      return;
+    }
+
+    if (!identifier || (identifier !== superAdminEmail && identifier !== superAdminUsername)) {
+      res.status(403).json({
+        ok: false,
+        error: 'Emergency rollback is restricted to Primary Super Admin credentials.',
+      });
+      return;
+    }
+
+    const envCfg = parseFirebaseConfigFromEnv();
+    const history = readLocalFirebaseHistory();
+    const trustedKeys = [
+      envCfg?.apiKey || '',
+      ...history.map((h) => h.config?.apiKey || ''),
+    ].filter(Boolean);
+
+    if (trustedKeys.length === 0) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'No trusted previous Firebase snapshot or Env Firebase configuration exists to verify against.',
+      });
+      return;
+    }
+
+    const authCheck = await verifySuperAdminPassword(
+      process.env,
+      password,
+      trustedKeys,
+      `emergency:${req.ip || 'local'}:${superAdminEmail}`
+    );
+    if (!authCheck.ok) {
+      appendLocalConfigAuditLog({
+        action: 'FAILED_EMERGENCY_ROLLBACK',
+        module: 'firebase_config',
+        summary: `Rejected emergency rollback attempt (${authCheck.error})`,
+        actorEmail: superAdminEmail,
+        previousProjectId: active.config?.projectId || '',
+        source: active.source,
+      });
+      res.status(authCheck.status || 401).json({ ok: false, error: authCheck.error });
+      return;
+    }
+
+    if (mode === 'rollback' && history.length > 0 && history[0]?.config) {
+      const valid = validateFirebaseConfigInput(history[0].config);
+      if (valid.ok && valid.config) {
+        const emergencyConfig = valid.config;
+        if (active.config) {
+          pushLocalFirebaseHistory({
+            config: active.config,
+            source: active.source,
+            savedBy: superAdminEmail,
+            reason: 'Broken/previous config before Emergency Rollback',
+          });
+        }
+        fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+        fs.writeFileSync(FIREBASE_OVERRIDE_FILE, JSON.stringify(emergencyConfig, null, 2), {
+          mode: 0o600,
+        });
+        appendLocalConfigAuditLog({
+          action: 'EMERGENCY_ROLLBACK_FIREBASE_CONFIG',
+          module: 'firebase_config',
+          summary: `Emergency rollback from ${active.config?.projectId || 'broken'} to previous snapshot ${emergencyConfig.projectId}`,
+          actorEmail: superAdminEmail,
+          previousProjectId: active.config?.projectId || '',
+          newProjectId: emergencyConfig.projectId,
+          source: 'ui_override',
+        });
+        res.json({
+          ok: true,
+          restoredSource: 'history_snapshot',
+          projectId: emergencyConfig.projectId,
+        });
+        return;
+      }
+    }
+
+    if (!envCfg) {
+      res.status(404).json({
+        ok: false,
+        error: 'No Env Firebase configuration or valid previous snapshot found to restore.',
+      });
+      return;
+    }
+
+    if (active.config) {
+      pushLocalFirebaseHistory({
+        config: active.config,
+        source: active.source,
+        savedBy: superAdminEmail,
+        reason: 'Backup before Emergency Reset to Env',
+      });
+    }
+    if (fs.existsSync(FIREBASE_OVERRIDE_FILE)) {
+      fs.unlinkSync(FIREBASE_OVERRIDE_FILE);
+    }
+    appendLocalConfigAuditLog({
+      action: 'EMERGENCY_RESET_FIREBASE_CONFIG',
+      module: 'firebase_config',
+      summary: `Emergency reset custom Firebase override (${active.config?.projectId || 'broken'}) back to Env (${envCfg.projectId})`,
+      actorEmail: superAdminEmail,
+      previousProjectId: active.config?.projectId || '',
+      newProjectId: envCfg.projectId,
+      source: 'env',
+    });
+    res.json({
+      ok: true,
+      restoredSource: 'env',
+      projectId: envCfg.projectId,
+    });
   });
 
   // Super Admin: Test Cloudinary connectivity cleanly from server
@@ -3427,7 +4396,11 @@ async function startServer(): Promise<void> {
           portalUserId: rawUserId,
           status: 'Active',
         });
-        writePortalSnapshot({ ...prevSnap, students: studentsArr });
+        const nextSnap = { ...prevSnap, students: studentsArr };
+        writePortalSnapshot({
+          ...nextSnap,
+          schoolSummary: buildServerSchoolSummary(nextSnap, prevSnap.schoolSummary),
+        });
       }
     } else if (role !== 'parent') {
       const teachersArr = [...(prevSnap.teachers || [])];
@@ -3446,7 +4419,11 @@ async function startServer(): Promise<void> {
           phone: '',
           status: 'Active',
         });
-        writePortalSnapshot({ ...prevSnap, teachers: teachersArr });
+        const nextSnap = { ...prevSnap, teachers: teachersArr };
+        writePortalSnapshot({
+          ...nextSnap,
+          schoolSummary: buildServerSchoolSummary(nextSnap, prevSnap.schoolSummary),
+        });
       }
     }
 
@@ -3563,7 +4540,11 @@ async function startServer(): Promise<void> {
       }
     }
 
-    writePortalSnapshot({
+    const nextLibraryBooks = Array.isArray(body.libraryBooks)
+      ? body.libraryBooks
+      : prev.libraryBooks || [];
+
+    const nextSnapshotBase: PortalSnapshot = {
       settings: nextSettings,
       banners: nextBanners,
       notices: nextNotices,
@@ -3578,14 +4559,27 @@ async function startServer(): Promise<void> {
       ledger: nextLedger,
       messages: nextMessages,
       notifications: nextNotifications.slice(0, 200),
-      libraryBooks: Array.isArray(body.libraryBooks)
-        ? body.libraryBooks
-        : prev.libraryBooks || [],
+      libraryBooks: nextLibraryBooks,
       messengerIdsMap: prev.messengerIdsMap || {},
       pushTokensMap: prev.pushTokensMap || {},
       syncedAt: new Date().toISOString(),
+    };
+
+    const incomingSummary =
+      body.schoolSummary && typeof body.schoolSummary === 'object'
+        ? (body.schoolSummary as Partial<SchoolSummary>)
+        : prev.schoolSummary;
+
+    const nextSchoolSummary = buildServerSchoolSummary(nextSnapshotBase, incomingSummary, {
+      authoritativeTeachers: Array.isArray(body.teachers),
+      authoritativeBanners: Array.isArray(body.banners),
     });
-    res.json({ ok: true });
+
+    writePortalSnapshot({
+      ...nextSnapshotBase,
+      schoolSummary: nextSchoolSummary,
+    });
+    res.json({ ok: true, schoolSummary: nextSchoolSummary });
   });
 
   // Staff/Admin: Fetch & Acknowledge pending writes submitted from ID+Password portal sessions
@@ -3689,7 +4683,7 @@ async function startServer(): Promise<void> {
   });
 
   // Portal Data endpoint (strictly ownership/role & dynamic-permission filtered by signed HMAC token)
-  app.get('/api/portal/data', (req: Request, res: Response) => {
+  app.get('/api/portal/data', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const session = verifyPortalToken(req);
     if (!session) {
@@ -3698,15 +4692,19 @@ async function startServer(): Promise<void> {
     }
 
     const snap = readPortalSnapshot();
+    const effectiveSettings = await getLivePortalSettings(snap);
     const rid = session.recordId;
-    const perms = resolvePortalSessionPermissions(session, snap.settings);
+    const perms = resolvePortalSessionPermissions(session, effectiveSettings);
     const allNotices = (snap.notices || []).filter((n) => n.status === 'Published');
     const allMessages = snap.messages || [];
     const allBooks = (snap.libraryBooks || []).filter((b) => b.published !== false);
 
+    const resolvedSchoolSummary = snap.schoolSummary || buildServerSchoolSummary(snap);
+
     if (session.role === 'scanner' && !perms.has('students_view')) {
       res.json({
-        settings: snap.settings || null,
+        settings: effectiveSettings || null,
+        schoolSummary: resolvedSchoolSummary,
         students: [],
         teachers: [],
         peerTeachers: [],
@@ -3809,20 +4807,23 @@ async function startServer(): Promise<void> {
         };
       });
 
-      const publicDirTeachers = (snap.teachers || []).map((t) => ({
-        id: t.id,
-        teacherCode: t.teacherCode,
-        roleType: t.roleType,
-        nameBn: t.nameBn,
-        nameEn: t.nameEn,
-        designationBn: t.designationBn,
-        designationEn: t.designationEn,
-        subject: t.subject,
-        ownerUid: t.ownerUid,
-      }));
+      const publicDirTeachers = (snap.teachers || [])
+        .filter((t) => isRealFacultyOrStaff(t as { roleType?: string }))
+        .map((t) => ({
+          id: t.id,
+          teacherCode: t.teacherCode,
+          roleType: t.roleType,
+          nameBn: t.nameBn,
+          nameEn: t.nameEn,
+          designationBn: t.designationBn,
+          designationEn: t.designationEn,
+          subject: t.subject,
+          ownerUid: t.ownerUid,
+        }));
 
       res.json({
-        settings: snap.settings || null,
+        settings: effectiveSettings || null,
+        schoolSummary: resolvedSchoolSummary,
         students: enrichedStu,
         teachers: [],
         peerTeachers: publicDirTeachers,
@@ -3884,20 +4885,23 @@ async function startServer(): Promise<void> {
         };
       });
 
-      const publicDirTeachers = (snap.teachers || []).map((t) => ({
-        id: t.id,
-        teacherCode: t.teacherCode,
-        roleType: t.roleType,
-        nameBn: t.nameBn,
-        nameEn: t.nameEn,
-        designationBn: t.designationBn,
-        designationEn: t.designationEn,
-        subject: t.subject,
-        ownerUid: t.ownerUid,
-      }));
+      const publicDirTeachers = (snap.teachers || [])
+        .filter((t) => isRealFacultyOrStaff(t as { roleType?: string }))
+        .map((t) => ({
+          id: t.id,
+          teacherCode: t.teacherCode,
+          roleType: t.roleType,
+          nameBn: t.nameBn,
+          nameEn: t.nameEn,
+          designationBn: t.designationBn,
+          designationEn: t.designationEn,
+          subject: t.subject,
+          ownerUid: t.ownerUid,
+        }));
 
       res.json({
-        settings: snap.settings || null,
+        settings: effectiveSettings || null,
+        schoolSummary: resolvedSchoolSummary,
         students: enrichedChildren,
         teachers: [],
         peerTeachers: publicDirTeachers,
@@ -3965,19 +4969,21 @@ async function startServer(): Promise<void> {
       perms.has('system_settings');
 
     const activeStudents = canViewStudents ? snap.students || [] : [];
-    const directoryTeachers = (snap.teachers || []).map((t) => ({
-      id: t.id,
-      teacherCode: t.teacherCode,
-      roleType: t.roleType,
-      nameBn: t.nameBn,
-      nameEn: t.nameEn,
-      designationBn: t.designationBn,
-      designationEn: t.designationEn,
-      subject: t.subject,
-      phone: t.phone,
-      ownerUid: t.ownerUid,
-      portalUserId: t.portalUserId,
-    }));
+    const directoryTeachers = (snap.teachers || [])
+      .filter((t) => isRealFacultyOrStaff(t as { roleType?: string }))
+      .map((t) => ({
+        id: t.id,
+        teacherCode: t.teacherCode,
+        roleType: t.roleType,
+        nameBn: t.nameBn,
+        nameEn: t.nameEn,
+        designationBn: t.designationBn,
+        designationEn: t.designationEn,
+        subject: t.subject,
+        phone: t.phone,
+        ownerUid: t.ownerUid,
+        portalUserId: t.portalUserId,
+      }));
 
     const visibleTeacherBooks = perms.has('library_access')
       ? allBooks.filter((b) => {
@@ -4011,7 +5017,8 @@ async function startServer(): Promise<void> {
     });
 
     res.json({
-      settings: snap.settings || null,
+      settings: effectiveSettings || null,
+      schoolSummary: resolvedSchoolSummary,
       students: activeStudents,
       teachers: canManageTeachers ? snap.teachers || [] : enrichedMyTeacher,
       peerTeachers:
@@ -4340,12 +5347,16 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({
+    const updatedSnap = {
       ...snap,
       evaluations: evals,
       attendance: attArr,
       messages: msgArr,
       notifications: notifArr,
+    };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
     });
     res.json({ ok: true, count: items.length || attendanceItems.length });
   });
@@ -4587,7 +5598,16 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, attendance: attArr, messages: msgArr, notifications: notifArr });
+    const updatedSnap = {
+      ...snap,
+      attendance: attArr,
+      messages: msgArr,
+      notifications: notifArr,
+    };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
     res.json({
       ok: true,
       count: items.length,
@@ -5006,7 +6026,11 @@ async function startServer(): Promise<void> {
     if (credsChanged) writePortalCredentials(creds);
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, students: studentsArr, qrTokens: qrTokensArr });
+    const updatedSnap = { ...snap, students: studentsArr, qrTokens: qrTokensArr };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
     res.json({ ok: true, id: docId });
   });
 
@@ -5129,7 +6153,11 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, teachers: teachersArr, qrTokens: qrTokensArr });
+    const updatedSnap = { ...snap, teachers: teachersArr, qrTokens: qrTokensArr };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
     res.json({ ok: true, id: docId });
   });
 
@@ -5489,7 +6517,16 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, attendance: attArr, scanners: scannersArr, notifications: notifArr });
+    const updatedSnap = {
+      ...snap,
+      attendance: attArr,
+      scanners: scannersArr,
+      notifications: notifArr,
+    };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
     res.json({
       ok: true,
       event: { id: docId, ...payload },
@@ -5549,7 +6586,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const incoming = { ...((req.body?.payload || {}) as Record<string, unknown>) };
-    const canManageSystem = actor.role === 'super_admin' || actor.perms.has('system_settings');
+    const canManageSystem = Boolean(actor.isPrimarySuperAdmin || actor.perms.has('system_settings'));
     if (!canManageSystem) {
       delete incoming.rolePermissions;
       delete incoming.userPermissionOverrides;
@@ -5566,7 +6603,12 @@ async function startServer(): Promise<void> {
       createdAt: new Date().toISOString(),
     });
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, settings: nextSettings });
+    const updatedSnap = { ...snap, settings: nextSettings };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
+    invalidateLiveSettingsCache();
     res.json({ ok: true });
   });
 
@@ -5707,7 +6749,11 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, notices: noticesArr, notifications: notifArr });
+    const updatedSnap = { ...snap, notices: noticesArr, notifications: notifArr };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
 
     res.json({ ok: true, id: docId });
   });
@@ -5868,7 +6914,11 @@ async function startServer(): Promise<void> {
       });
     }
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, banners: bannersArr });
+    const updatedSnap = { ...snap, banners: bannersArr };
+    writePortalSnapshot({
+      ...updatedSnap,
+      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+    });
     res.json({ ok: true, id: docId });
   });
 

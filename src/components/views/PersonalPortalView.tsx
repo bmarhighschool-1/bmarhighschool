@@ -45,6 +45,7 @@ import type {
   QrToken,
   SchoolMessage,
   SchoolSettings,
+  SchoolSummary,
   StudentFee,
   StudentPrivateRecord,
   TeacherPrivateRecord,
@@ -55,6 +56,7 @@ interface PersonalPortalViewProps {
   lang: Language;
   user: UserAccount;
   settings: SchoolSettings;
+  schoolSummary?: SchoolSummary;
   myStudents: StudentPrivateRecord[];
   myTeachers: TeacherPrivateRecord[];
   peerTeachers?: TeacherPrivateRecord[];
@@ -90,6 +92,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   lang,
   user,
   settings,
+  schoolSummary,
   myStudents,
   myTeachers,
   peerTeachers = [],
@@ -1619,6 +1622,36 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Central School-Wide Summary Strip (Non-PII, Identical Across All Portals) */}
+      {schoolSummary && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 no-print">
+          <div className="px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('totalStudents')}</p>
+            <p className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+              {schoolSummary.totalStudents}
+            </p>
+          </div>
+          <div className="px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('totalTeachers')}</p>
+            <p className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+              {schoolSummary.totalTeachers}
+            </p>
+          </div>
+          <div className="px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('totalClasses')}</p>
+            <p className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+              {schoolSummary.totalClasses}
+            </p>
+          </div>
+          <div className="px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('publishedNotices')}</p>
+            <p className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+              {schoolSummary.publishedNoticesCount}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Attendance Confirmation Panel */}
       {canConfirmAttendance && attOpen && (

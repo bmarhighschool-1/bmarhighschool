@@ -5,6 +5,7 @@ export type UserRole =
   | 'school_admin'
   | 'head_teacher'
   | 'teacher'
+  | 'staff'
   | 'accountant'
   | 'receptionist'
   | 'student'
@@ -40,6 +41,12 @@ export interface UserAccount {
   displayName: string;
   email: string;
   role: UserRole;
+  assignmentStatus?: 'pending' | 'assigned' | 'linked';
+  isPrimarySuperAdmin?: boolean;
+  accountStatus?: 'active' | 'disabled';
+  emailVerified?: boolean;
+  providerId?: string;
+  lastLoginAt?: unknown;
   linkedStudentId?: string;
   linkedStudentIds?: string[];
   linkedTeacherId?: string;
@@ -571,4 +578,19 @@ export interface MessengerTemplateDoc {
   updatedAt?: unknown;
 }
 
-
+export interface SchoolSummary {
+  totalStudents: number;
+  activeStudents: number;
+  totalTeachers: number;
+  activeTeachers: number;
+  totalClasses: number;
+  classList: string[];
+  publishedNoticesCount: number;
+  activeBannersCount: number;
+  todayDate: string;
+  todayAttendanceCount: number;
+  todayEvaluationsCount: number;
+  syncedAt?: string;
+  updatedBy?: string;
+  updatedAt?: unknown;
+}

@@ -1208,26 +1208,11 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         type: 'ok',
         text:
           lang === 'bn'
-            ? `Super Admin Google যাচাইকরণের মাধ্যমে সকল হিসাব (${fees.length}টি ফি ও ${ledger.length}টি ক্যাশবুক এন্ট্রি) স্থায়ীভাবে মুছে ফেলা হয়েছে।`
-            : `Verified via Google Sign-In and permanently cleared ${fees.length} fee records and ${ledger.length} cashbook entries.`,
+            ? `Super Admin অনুমোদনের মাধ্যমে সকল হিসাব (${fees.length}টি ফি ও ${ledger.length}টি ক্যাশবুক এন্ট্রি) স্থায়ীভাবে মুছে ফেলা হয়েছে।`
+            : `Permanently cleared ${fees.length} fee records and ${ledger.length} cashbook entries.`,
       });
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/user-mismatch') {
-        setPurgeError(
-          lang === 'bn'
-            ? 'অনুগ্রহ করে বর্তমান Super Admin Google অ্যাকাউন্টটিই নির্বাচন করুন।'
-            : 'Please select the currently signed-in Super Admin Google account.'
-        );
-      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setPurgeError(
-          lang === 'bn'
-            ? 'Google Sign-In পপআপটি বাতিল করা হয়েছে।'
-            : 'Google Sign-In verification was cancelled.'
-        );
-      } else {
-        setPurgeError(err instanceof Error ? err.message : 'Failed to clear accounts.');
-      }
+      setPurgeError(err instanceof Error ? err.message : 'Failed to clear accounts.');
     } finally {
       setPurgeBusy(false);
     }

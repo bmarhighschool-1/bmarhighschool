@@ -180,6 +180,13 @@ export const MANAGEABLE_ROLES: {
     summaryEn: 'Own classes/subjects, attendance, daily evaluation, marks entry (academic tasks only)',
   },
   {
+    role: 'staff',
+    labelBn: 'Staff (কর্মচারী)',
+    labelEn: 'Staff',
+    summaryBn: 'প্রধান কাজ: নিজস্ব পোর্টাল, উপস্থিতি ও সাধারণ স্টাফ কার্যক্রম | সীমাবদ্ধতা: প্রশাসনিক বা আর্থিক অনুমতি নয়',
+    summaryEn: 'Personal portal, attendance, and general staff tasks only',
+  },
+  {
     role: 'accountant',
     labelBn: 'Accountant (হিসাবরক্ষক)',
     labelEn: 'Accountant',
@@ -231,6 +238,13 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'library_access',
     'personal_portal',
   ],
+  staff: [
+    'view_dashboard',
+    'students_view',
+    'qr_scan',
+    'library_access',
+    'personal_portal',
+  ],
   accountant: [
     'view_dashboard',
     'students_view',
@@ -270,19 +284,27 @@ export function getRoleEffectivePermissions(
   const configured = settings?.rolePermissions?.[role];
   if (Array.isArray(configured)) {
     return Array.from(
-      new Set(configured.filter((k): k is PermissionKey => VALID_PERMISSION_SET.has(k as PermissionKey)))
+      new Set(
+        configured.filter(
+          (k): k is PermissionKey =>
+            k !== 'system_settings' && VALID_PERMISSION_SET.has(k as PermissionKey)
+        )
+      )
     );
   }
-  return [...getRoleDefaultPermissions(role)];
+  return [...getRoleDefaultPermissions(role)].filter((k) => k !== 'system_settings');
 }
 
 export function resolveUserPermissions(
-  user?: Pick<UserAccount, 'uid' | 'userId' | 'role'> | null,
+  user?: Pick<UserAccount, 'uid' | 'userId' | 'role' | 'isPrimarySuperAdmin'> | null,
   settings?: SchoolSettings | null
 ): Set<PermissionKey> {
   if (!user) return new Set();
   if (user.role === 'super_admin') {
-    return new Set(ALL_PERMISSION_KEYS);
+    if (user.isPrimarySuperAdmin) {
+      return new Set(ALL_PERMISSION_KEYS);
+    }
+    return new Set(ALL_PERMISSION_KEYS.filter((k) => k !== 'system_settings'));
   }
 
   const base = new Set<PermissionKey>(getRoleEffectivePermissions(user.role, settings));
@@ -294,7 +316,7 @@ export function resolveUserPermissions(
       if (!ov) continue;
       if (Array.isArray(ov.allow)) {
         for (const p of ov.allow) {
-          if (VALID_PERMISSION_SET.has(p as PermissionKey)) {
+          if (p !== 'system_settings' && VALID_PERMISSION_SET.has(p as PermissionKey)) {
             base.add(p as PermissionKey);
           }
         }
@@ -306,11 +328,12 @@ export function resolveUserPermissions(
       }
     }
   }
+  base.delete('system_settings');
   return base;
 }
 
 export function hasPermission(
-  user: Pick<UserAccount, 'uid' | 'userId' | 'role'> | null | undefined,
+  user: Pick<UserAccount, 'uid' | 'userId' | 'role' | 'isPrimarySuperAdmin'> | null | undefined,
   settings: SchoolSettings | null | undefined,
   permission: PermissionKey
 ): boolean {
@@ -318,7 +341,7 @@ export function hasPermission(
 }
 
 export function hasAnyPermission(
-  user: Pick<UserAccount, 'uid' | 'userId' | 'role'> | null | undefined,
+  user: Pick<UserAccount, 'uid' | 'userId' | 'role' | 'isPrimarySuperAdmin'> | null | undefined,
   settings: SchoolSettings | null | undefined,
   permissions: PermissionKey[]
 ): boolean {
@@ -343,6 +366,7 @@ export function mapTeacherCategoryToUserRole(category: TeacherRoleType | string)
     case 'scanner':
       return 'scanner';
     case 'staff':
+      return 'staff';
     case 'teacher':
     default:
       return 'teacher';

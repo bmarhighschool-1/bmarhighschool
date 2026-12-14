@@ -7,6 +7,7 @@ import {
   KV_INTEGRATIONS_KEY,
   readKvStoredIntegrations,
   verifySuperAdmin,
+  verifySuperAdminPassword,
 } from '../../_lib/messengerCore.js';
 import { maskSecret, resolvePlatformIntegrationsWithKV } from '../../_lib/platformConfig.js';
 
@@ -95,6 +96,24 @@ export async function onRequestPost(context) {
     body = await context.request.json();
   } catch {
     body = {};
+  }
+
+  const clientIp = context.request.headers.get('cf-connecting-ip') || 'edge';
+  const reauthCheck = await verifySuperAdminPassword(
+    env,
+    typeof body.reauthPassword === 'string' ? body.reauthPassword : '',
+    [],
+    `${clientIp}:${admin.email.toLowerCase()}`
+  );
+  if (!reauthCheck.ok) {
+    await appendKvConfigAuditLog(env, {
+      action: 'FAILED_PASSWORD_REAUTH',
+      module: 'integrations',
+      summary: `Rejected integration secret update (${reauthCheck.error})`,
+      actorUid: admin.uid,
+      actorEmail: admin.email,
+    });
+    return jsonResponse({ ok: false, error: reauthCheck.error }, reauthCheck.status || 401);
   }
 
   const current = await readKvStoredIntegrations(env);

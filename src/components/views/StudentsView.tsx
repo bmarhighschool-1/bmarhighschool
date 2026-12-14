@@ -11,7 +11,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { doc, serverTimestamp, writeBatch, deleteDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
@@ -681,8 +681,28 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
   const handleDelete = async (stu: StudentPrivateRecord) => {
     try {
-      await deleteDoc(doc(db, 'students', stu.id));
-      await deleteDoc(doc(db, 'student_public_profiles', stu.id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'students', stu.id));
+      batch.delete(doc(db, 'student_public_profiles', stu.id));
+      qrTokens
+        .filter((q) => q.studentId === stu.id)
+        .forEach((tok) => {
+          batch.delete(doc(db, 'qr_tokens', tok.id));
+        });
+      batch.set(doc(db, 'audit_logs', `log_del_stu_${Date.now()}`), {
+        action: 'DELETE_STUDENT',
+        module: 'students',
+        targetId: stu.id,
+        summary: `Deleted student ${stu.nameEn || stu.nameBn} (${stu.studentCode})`,
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: user.role,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      if (selectedStudent?.id === stu.id) {
+        setSelectedStudent(null);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `students/${stu.id}`);
     }
