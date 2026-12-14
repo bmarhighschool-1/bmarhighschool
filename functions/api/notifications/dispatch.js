@@ -3,6 +3,7 @@ import {
   fsGetDoc,
   fsListCollection,
   jsonResponse,
+  readEnv,
   resolveFirestoreAuth,
   sendMessengerGraphMessage,
   verifyFirebaseCaller,
@@ -14,6 +15,250 @@ import {
 
 export async function onRequestOptions() {
   return new Response(null, { status: 204, headers: corsHeaders() });
+}
+
+function base64UrlToUint8Array(base64UrlStr) {
+  const clean = String(base64UrlStr || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  const pad = '='.repeat((4 - (clean.length % 4)) % 4);
+  const raw = atob(clean + pad);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+
+function uint8ArrayToBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function createVapidJwt(audienceOrigin, subject, vapidPrivateKeyBase64Url) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = uint8ArrayToBase64Url(new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const payload = uint8ArrayToBase64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        aud: audienceOrigin,
+        exp: nowSec + 12 * 3600,
+        sub: subject && (subject.startsWith('mailto:') || subject.startsWith('https://'))
+          ? subject
+          : 'mailto:admin@school.local',
+      })
+    )
+  );
+  const signingInput = `${header}.${payload}`;
+  const rawKey = base64UrlToUint8Array(vapidPrivateKeyBase64Url);
+  const cryptoKey = await crypto.subtle.importKey(
+    'pkcs8',
+    rawKey.length === 32 ? wrapRawP256PrivateKeyToPkcs8(rawKey) : rawKey,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: { name: 'SHA-256' } },
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+  const sig = uint8ArrayToBase64Url(new Uint8Array(sigBuf));
+  return `${signingInput}.${sig}`;
+}
+
+function wrapRawP256PrivateKeyToPkcs8(raw32) {
+  // PKCS#8 header for secp256r1 (P-256) 32-byte private key
+  const prefix = new Uint8Array([
+    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+    0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+    0x01, 0x01, 0x04, 0x20,
+  ]);
+  const out = new Uint8Array(prefix.length + raw32.length);
+  out.set(prefix, 0);
+  out.set(raw32, prefix.length);
+  return out;
+}
+
+async function encryptWebPushPayload(subscriptionJson, plaintext, vapidPublicKeyBase64Url) {
+  const endpoint = subscriptionJson.endpoint;
+  const p256dhBytes = base64UrlToUint8Array(subscriptionJson.keys?.p256dh || '');
+  const authSecret = base64UrlToUint8Array(subscriptionJson.keys?.auth || '');
+  const localPubRaw = base64UrlToUint8Array(vapidPublicKeyBase64Url);
+
+  const receiverKey = await crypto.subtle.importKey(
+    'raw',
+    p256dhBytes,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+
+  const ephemeralPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits']
+  );
+
+  const ephemeralPubRaw = new Uint8Array(
+    await crypto.subtle.exportKey('raw', ephemeralPair.publicKey)
+  );
+
+  const sharedSecret = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: receiverKey },
+      ephemeralPair.privateKey,
+      256
+    )
+  );
+
+  const encoder = new TextEncoder();
+  const prkKey = await crypto.subtle.importKey('raw', authSecret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const prkInfo = new Uint8Array([
+    ...encoder.encode('WebPush: info\0'),
+    ...p256dhBytes,
+    ...ephemeralPubRaw,
+  ]);
+  const prkBits = new Uint8Array(await crypto.subtle.sign('HMAC', prkKey, prkInfo));
+
+  const ikmKey = await crypto.subtle.importKey('raw', sharedSecret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const ikm = new Uint8Array(await crypto.subtle.sign('HMAC', ikmKey, prkBits));
+
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const saltKey = await crypto.subtle.importKey('raw', salt, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const cekPrk = new Uint8Array(
+    await crypto.subtle.sign('HMAC', saltKey, new Uint8Array([...encoder.encode('Content-Encoding: aes128gcm\0'), 1]))
+  );
+  const cek = cekPrk.slice(0, 16);
+
+  const noncePrk = new Uint8Array(
+    await crypto.subtle.sign('HMAC', saltKey, new Uint8Array([...encoder.encode('Content-Encoding: nonce\0'), 1]))
+  );
+  const nonce = noncePrk.slice(0, 12);
+
+  const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
+  const paddedPlaintext = new Uint8Array([...encoder.encode(plaintext), 2]);
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, paddedPlaintext)
+  );
+
+  const rs = 4096;
+  const header = new Uint8Array(16 + 4 + 1 + ephemeralPubRaw.length);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, rs, false);
+  header[20] = ephemeralPubRaw.length;
+  header.set(ephemeralPubRaw, 21);
+
+  const body = new Uint8Array(header.length + ciphertext.length);
+  body.set(header, 0);
+  body.set(ciphertext, header.length);
+  void localPubRaw;
+
+  return { endpoint, body };
+}
+
+async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/' }) {
+  const tokens = Array.from(new Set((tokensRaw || []).map((t) => String(t || '').trim()).filter(Boolean)));
+  if (tokens.length === 0) return 'None';
+
+  const info = await resolvePlatformIntegrationsWithKV(env);
+  const vapidPublicKey = String(info.vapidPublicKey || '').trim();
+  const vapidPrivateKey = String(info.vapidPrivateKey || '').trim();
+  const vapidSubject = String(readEnv(env, 'VAPID_SUBJECT') || 'mailto:admin@school.local').trim();
+  const safeTitle = String(title || 'স্কুল নোটিফিকেশন').trim().slice(0, 140) || 'স্কুল নোটিফিকেশন';
+  const safeBody = String(bodyText || '').trim().slice(0, 600);
+  if (!safeBody) return 'None';
+
+  let sentAny = false;
+  let hadFailure = false;
+
+  for (const entry of tokens.slice(0, 15)) {
+    if (entry.startsWith('{')) {
+      if (!vapidPublicKey || !vapidPrivateKey) {
+        hadFailure = true;
+        continue;
+      }
+      try {
+        const sub = JSON.parse(entry);
+        if (sub && typeof sub.endpoint === 'string' && sub.keys?.p256dh && sub.keys?.auth) {
+          const origin = new URL(sub.endpoint).origin;
+          const jwt = await createVapidJwt(origin, vapidSubject, vapidPrivateKey);
+          const { endpoint, body } = await encryptWebPushPayload(
+            sub,
+            JSON.stringify({
+              title: safeTitle,
+              body: safeBody,
+              url,
+              tag: 'school-alert',
+            }),
+            vapidPublicKey
+          );
+
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `vapid t=${jwt}, k=${vapidPublicKey}`,
+              'Content-Encoding': 'aes128gcm',
+              'Content-Type': 'application/octet-stream',
+              TTL: '86400',
+            },
+            body,
+          });
+
+          if (resp.ok || resp.status === 201) sentAny = true;
+          else hadFailure = true;
+        } else {
+          hadFailure = true;
+        }
+      } catch {
+        hadFailure = true;
+      }
+    } else if (info.fcmServerKey) {
+      try {
+        const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `key=${info.fcmServerKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            to: entry,
+            notification: { title: safeTitle, body: safeBody },
+            data: { title: safeTitle, body: safeBody, url },
+          }),
+        });
+        if (fcmResp.ok) sentAny = true;
+        else hadFailure = true;
+      } catch {
+        hadFailure = true;
+      }
+    }
+  }
+
+  if (sentAny) return 'Sent';
+  return hadFailure ? 'Failed' : 'Pending';
+}
+
+function collectPushTokensFromDoc(doc, usersById = new Map()) {
+  const out = [];
+  if (doc && Array.isArray(doc.pushTokens)) {
+    for (const t of doc.pushTokens) {
+      if (typeof t === 'string' && t.trim()) out.push(t.trim());
+    }
+  }
+  const uids = [doc?.ownerUid, doc?.parentUid, doc?.userId, doc?.uid].filter(
+    (u) => typeof u === 'string' && u.trim()
+  );
+  for (const uid of uids) {
+    const uDoc = usersById.get(uid.trim());
+    if (uDoc && Array.isArray(uDoc.pushTokens)) {
+      for (const t of uDoc.pushTokens) {
+        if (typeof t === 'string' && t.trim()) out.push(t.trim());
+      }
+    }
+  }
+  return Array.from(new Set(out));
 }
 
 async function sendWhatsAppCloud(env, toRaw, text) {
@@ -67,13 +312,16 @@ export async function onRequestPost(context) {
 
   const wantWhatsapp = body.skipWhatsapp !== true && body.whatsappEnabled === true;
   const wantMessenger = body.messengerEnabled !== false;
+  const wantPush = body.pushEnabled !== false;
   const moduleType = String(body.moduleType || body.titleBn || 'School Alert').slice(0, 60);
   const subject = String(body.subject || body.titleBn || '').slice(0, 160);
   const sentByName = String(body.sentByName || caller.displayName || '').slice(0, 160);
   const sentByRole = String(body.sentByRole || caller.role || '').slice(0, 60);
   const explicitTag = String(body.tag || '').slice(0, 60);
+  const pushTitle = String(body.titleBn || body.subject || moduleType || 'স্কুল নোটিফিকেশন').slice(0, 140);
+  const pushUrl = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : '/';
 
-  if (!wantMessenger && !wantWhatsapp) {
+  if (!wantMessenger && !wantWhatsapp && !wantPush) {
     return jsonResponse({
       ok: true,
       whatsappSent: false,
@@ -91,7 +339,9 @@ export async function onRequestPost(context) {
       ok: true,
       whatsappSent: false,
       messengerSent: false,
+      pushSent: false,
       messengerStatus: wantMessenger ? 'Pending' : 'None',
+      pushStatus: wantPush ? 'Pending' : 'None',
       error: 'Firestore access unavailable on worker',
     });
   }
@@ -99,7 +349,15 @@ export async function onRequestPost(context) {
   const targetType = String(body.targetType || 'student');
   let whatsappStatus = 'None';
   let messengerStatus = 'None';
+  let pushStatus = 'None';
   let lastErr = '';
+
+  const usersList = wantPush ? await fsListCollection(fsAuth, 'users', 500).catch(() => []) : [];
+  const usersById = new Map();
+  for (const u of usersList) {
+    const uid = String(u.id || u.uid || '').trim();
+    if (uid) usersById.set(uid, u);
+  }
 
   const dispatchOne = async (target) => {
     const res = await sendMessengerGraphMessage({
@@ -127,6 +385,16 @@ export async function onRequestPost(context) {
     if (wantWhatsapp && waPhone) {
       whatsappStatus = await sendWhatsAppCloud(env, waPhone, messageBn);
     }
+    if (wantPush) {
+      const pushTokens = collectPushTokensFromDoc(stu, usersById);
+      if (pushTokens.length > 0) {
+        pushStatus = await sendWebPushToTokens(env, pushTokens, {
+          title: pushTitle,
+          bodyText: messageBn,
+          url: pushUrl,
+        });
+      }
+    }
     let psid = String(body.psid || stu?.guardianMessengerId || '').trim();
     if (!psid) {
       const mappings = await fsListCollection(fsAuth, 'guardian_messenger', 200).catch(() => []);
@@ -153,6 +421,16 @@ export async function onRequestPost(context) {
     if (wantWhatsapp && waPhone) {
       whatsappStatus = await sendWhatsAppCloud(env, waPhone, messageBn);
     }
+    if (wantPush) {
+      const pushTokens = collectPushTokensFromDoc(tch, usersById);
+      if (pushTokens.length > 0) {
+        pushStatus = await sendWebPushToTokens(env, pushTokens, {
+          title: pushTitle,
+          bodyText: messageBn,
+          url: pushUrl,
+        });
+      }
+    }
     const psid = String(body.psid || tch?.messengerId || '').trim();
     if (wantMessenger && psid) {
       const r = await dispatchOne({
@@ -175,6 +453,16 @@ export async function onRequestPost(context) {
     if (wantWhatsapp && waPhone) {
       whatsappStatus = await sendWhatsAppCloud(env, waPhone, messageBn);
     }
+    if (wantPush && head) {
+      const pushTokens = collectPushTokensFromDoc(head, usersById);
+      if (pushTokens.length > 0) {
+        pushStatus = await sendWebPushToTokens(env, pushTokens, {
+          title: pushTitle,
+          bodyText: messageBn,
+          url: pushUrl,
+        });
+      }
+    }
     const psid = String(head?.messengerId || '').trim();
     if (wantMessenger && psid) {
       const r = await dispatchOne({
@@ -194,9 +482,14 @@ export async function onRequestPost(context) {
       targetType === 'all_students' || audience === 'All' || audience === 'Students' || audience === 'Guardians';
 
     const targets = new Map();
+    const allPushTokens = new Set();
+
     if (includeTeachers) {
       const teachers = await fsListCollection(fsAuth, 'teachers', 150).catch(() => []);
       for (const t of teachers) {
+        if (wantPush) {
+          collectPushTokensFromDoc(t, usersById).forEach((tok) => allPushTokens.add(tok));
+        }
         const psid = String(t.messengerId || '').trim();
         if (psid && !targets.has(psid)) {
           targets.set(psid, {
@@ -213,6 +506,9 @@ export async function onRequestPost(context) {
       for (const s of students) {
         if (s.status === 'Transferred') continue;
         if (targetClass && String(s.className || '') !== targetClass) continue;
+        if (wantPush) {
+          collectPushTokensFromDoc(s, usersById).forEach((tok) => allPushTokens.add(tok));
+        }
         const psid = String(s.guardianMessengerId || '').trim();
         if (psid && !targets.has(psid)) {
           targets.set(psid, {
@@ -224,6 +520,14 @@ export async function onRequestPost(context) {
           });
         }
       }
+    }
+
+    if (wantPush && allPushTokens.size > 0) {
+      pushStatus = await sendWebPushToTokens(env, Array.from(allPushTokens), {
+        title: pushTitle,
+        bodyText: messageBn,
+        url: pushUrl,
+      });
     }
 
     if (wantMessenger) {
@@ -244,10 +548,10 @@ export async function onRequestPost(context) {
     ok: true,
     whatsappSent: whatsappStatus === 'Sent',
     messengerSent: messengerStatus === 'Sent',
-    pushSent: false,
+    pushSent: pushStatus === 'Sent',
     whatsappStatus,
     messengerStatus,
-    pushStatus: 'None',
+    pushStatus,
     error: lastErr || undefined,
   });
 }
