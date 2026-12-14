@@ -1,5 +1,5 @@
 // Security TDD Specification Verification for Firestore Rules
-// Verifies the "Dirty Dozen" adversarial payloads defined in security_spec.md
+// Verifies the "Dirty Dozen" adversarial payloads defined in s ecurity_spec.md
 
 export interface RuleTestCase {
   id: number;
