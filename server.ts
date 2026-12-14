@@ -2143,7 +2143,8 @@ async function startServer(): Promise<void> {
   });
 
   // Admin & Super Admin: List/sync Firebase Auth users & manage account status
-  app.get('/api/admin/users', async (req: Request, res: Response) => {
+    // Admin & Super Admin: List/sync Firebase Auth users & manage account status
+  app.get(['/api/admin/users', '/api/admin/firebase-users'], async (req: Request, res: Response) => {
     const staff = await verifyStaffOrAdmin(req);
     const canView =
       staff &&
@@ -2160,6 +2161,57 @@ async function startServer(): Promise<void> {
     );
     res.json({ ok: true, ...result });
   });
+
+  app.post(['/api/admin/users', '/api/admin/firebase-users'], async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    const canManage =
+      staff &&
+      (staff.isPrimarySuperAdmin || ['super_admin', 'school_admin'].includes(staff.role));
+    if (!canManage) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const authUser = await verifyAuthenticatedUser(req);
+    const nodeEnv = buildNodeRuntimeEnv();
+    const caller = {
+      uid: staff.uid,
+      email: staff.email,
+      role: staff.role,
+      isPrimarySuperAdmin: staff.isPrimarySuperAdmin,
+      idToken: authUser?.idToken || '',
+    };
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+
+    if (action === 'sync') {
+      const result = await syncAllFirebaseUsersToFirestore(nodeEnv, caller.idToken);
+      res.json({ ok: true, ...result });
+      return;
+    }
+
+    if (action === 'create_user') {
+      const result = await createUserWithSync(nodeEnv, caller, {
+        identifier:
+          typeof req.body?.identifier === 'string'
+            ? req.body.identifier
+            : typeof req.body?.email === 'string'
+              ? req.body.email
+              : '',
+        password: typeof req.body?.password === 'string' ? req.body.password : '',
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : '',
+        role: typeof req.body?.role === 'string' ? req.body.role : 'teacher',
+        linkSelection:
+          typeof req.body?.linkSelection === 'string'
+            ? req.body.linkSelection
+            : typeof req.body?.selection === 'string'
+              ? req.body.selection
+              : 'none',
+        uid: typeof req.body?.uid === 'string' ? req.body.uid : '',
+      });
+      res.status(result.status).json(result.body);
+      return;
+    }
+
 
   app.post('/api/admin/users', async (req: Request, res: Response) => {
     const staff = await verifyStaffOrAdmin(req);
