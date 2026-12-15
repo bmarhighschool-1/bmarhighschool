@@ -1,4 +1,3 @@
-// src/lib/offlineSync.ts (লাইন ১ - ১৩২ প্রতিস্থাপন করুন)
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   AttendanceEvent,
@@ -43,8 +42,10 @@ export interface PendingOperation {
     deleteDoc?: boolean;
   }>;
   status: SyncStatus;
+  retryCount?: number;
   errorMessage?: string;
   createdAtIso: string;
+  updatedAtIso?: string;
 }
 
 export interface PendingUploadItem {
@@ -58,10 +59,12 @@ export interface PendingUploadItem {
   targetDocId?: string;
   targetField?: string;
   status: SyncStatus;
+  retryCount?: number;
   secureUrl?: string;
   publicId?: string;
   errorMessage?: string;
   createdAtIso: string;
+  updatedAtIso?: string;
 }
 
 interface SchoolOfflineDB extends DBSchema {
@@ -99,6 +102,9 @@ function getOfflineDb() {
           db.createObjectStore('pending_uploads', { keyPath: 'uploadId' });
         }
       },
+    }).catch((err) => {
+      dbPromise = null;
+      throw err;
     });
   }
   return dbPromise;
@@ -107,8 +113,14 @@ function getOfflineDb() {
 export async function setCachedSnapshot(key: string, data: unknown): Promise<void> {
   try {
     const db = await getOfflineDb();
-    await db.put('cache', { key, updatedAtIso: new Date().toISOString(), data });
-  } catch { /* Ignore quota errors */ }
+    await db.put('cache', {
+      key,
+      updatedAtIso: new Date().toISOString(),
+      data,
+    });
+  } catch {
+    // Ignore quota or storage errors
+  }
 }
 
 export async function getCachedSnapshot<T>(key: string): Promise<T | null> {
@@ -144,11 +156,14 @@ export async function enqueueOfflineOperation(
   op: Omit<PendingOperation, 'status' | 'createdAtIso'>
 ): Promise<void> {
   const db = await getOfflineDb();
+  const nowIso = new Date().toISOString();
   await db.put('pending_ops', {
     ...op,
     action: op.action || 'create',
     status: 'Pending',
-    createdAtIso: new Date().toISOString(),
+    retryCount: op.retryCount ?? 0,
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
   });
 }
 
@@ -166,18 +181,41 @@ export async function updateOperationStatus(
   status: SyncStatus,
   errorMessage?: string
 ): Promise<void> {
-  const db = await getOfflineDb();
-  const existing = await db.get('pending_ops', operationId);
-  if (!existing) return;
-  await db.put('pending_ops', { ...existing, status, errorMessage });
+  try {
+    const db = await getOfflineDb();
+    const existing = await db.get('pending_ops', operationId);
+    if (!existing) return;
+    const nextRetryCount =
+      status === 'Failed'
+        ? (existing.retryCount ?? 0) + 1
+        : status === 'Synced'
+          ? existing.retryCount ?? 0
+          : existing.retryCount ?? 0;
+
+    await db.put('pending_ops', {
+      ...existing,
+      status,
+      retryCount: nextRetryCount,
+      errorMessage,
+      updatedAtIso: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export async function clearSyncedOperations(): Promise<void> {
-  const db = await getOfflineDb();
-  const all = await db.getAll('pending_ops');
-  await Promise.all(
-    all.filter((op) => op.status === 'Synced').map((op) => db.delete('pending_ops', op.operationId))
-  );
+  try {
+    const db = await getOfflineDb();
+    const all = await db.getAll('pending_ops');
+    await Promise.all(
+      all
+        .filter((op) => op.status === 'Synced')
+        .map((op) => db.delete('pending_ops', op.operationId))
+    );
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 // --- ফাইল ও ছবি আপলোড Queue ফাংশনসমূহ ---
@@ -185,10 +223,13 @@ export async function enqueueOfflineUpload(
   item: Omit<PendingUploadItem, 'status' | 'createdAtIso'>
 ): Promise<void> {
   const db = await getOfflineDb();
+  const nowIso = new Date().toISOString();
   await db.put('pending_uploads', {
     ...item,
     status: 'Pending',
-    createdAtIso: new Date().toISOString(),
+    retryCount: item.retryCount ?? 0,
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
   });
 }
 
@@ -206,17 +247,37 @@ export async function updateUploadStatus(
   status: SyncStatus,
   extra?: { secureUrl?: string; publicId?: string; errorMessage?: string }
 ): Promise<void> {
-  const db = await getOfflineDb();
-  const existing = await db.get('pending_uploads', uploadId);
-  if (!existing) return;
-  await db.put('pending_uploads', { ...existing, status, ...extra });
+  try {
+    const db = await getOfflineDb();
+    const existing = await db.get('pending_uploads', uploadId);
+    if (!existing) return;
+    const nextRetryCount =
+      status === 'Failed'
+        ? (existing.retryCount ?? 0) + 1
+        : existing.retryCount ?? 0;
+
+    await db.put('pending_uploads', {
+      ...existing,
+      status,
+      retryCount: nextRetryCount,
+      ...extra,
+      updatedAtIso: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export async function clearSyncedUploads(): Promise<void> {
-  const db = await getOfflineDb();
-  const all = await db.getAll('pending_uploads');
-  await Promise.all(
-    all.filter((u) => u.status === 'Synced').map((u) => db.delete('pending_uploads', u.uploadId))
-  );
+  try {
+    const db = await getOfflineDb();
+    const all = await db.getAll('pending_uploads');
+    await Promise.all(
+      all
+        .filter((u) => u.status === 'Synced')
+        .map((u) => db.delete('pending_uploads', u.uploadId))
+    );
+  } catch {
+    // Ignore storage errors
+  }
 }
-
