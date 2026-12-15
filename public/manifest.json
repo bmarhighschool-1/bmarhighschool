@@ -1,8 +1,8 @@
 
 {
   "id": "/",
-  "name": "BMAR High School Management System",
-  "short_name": "BMAR School",
+  "name": "School Management System",
+  "short_name": "My School",
   "description": "Single-School Management Portal for Students, Guardians, Teachers & Administration",
   "start_url": "/",
   "scope": "/",
