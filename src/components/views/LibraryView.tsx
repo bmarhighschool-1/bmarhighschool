@@ -15,8 +15,9 @@ import {
   Loader2,
   Users,
 } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { enqueueOperation } from '../../lib/offlineSync';
 import { useT } from '../../i18n/translations';
 import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
 import { uploadPdfToCloudinary } from '../../lib/cloudinary';
@@ -37,9 +38,12 @@ interface LibraryViewProps {
   settings: SchoolSettings;
   books: LibraryBook[];
   myStudents: StudentPrivateRecord[];
+  isOffline?: boolean;
   portalToken?: string | null;
   isCredentialSession?: boolean;
   onOpenSettings: () => void;
+  onPendingChanged?: () => void | Promise<void>;
+  onLocalBooksChange?: React.Dispatch<React.SetStateAction<LibraryBook[]>>;
 }
 
 const VISIBILITY_LABELS: Record<LibraryVisibility, { bn: string; en: string }> = {
@@ -65,12 +69,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   settings,
   books,
   myStudents,
+  isOffline = false,
   portalToken,
   isCredentialSession = false,
   onOpenSettings,
+  onPendingChanged,
+  onLocalBooksChange,
 }) => {
   const t = useT(lang);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'All' | LibraryCategory>('All');
@@ -109,7 +117,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const isStaff = !['student', 'parent', 'scanner'].includes(user.role);
   const studentClassNames = new Set(myStudents.map((s) => s.className).filter(Boolean));
 
-  // Filter books by visibility audience + search + category
   const visibleBooks = books.filter((book) => {
     if (!canManage) {
       if (!book.published) return false;
@@ -213,7 +220,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setPdfProgress(5);
     setPdfStorageNote(null);
     try {
-      // Primary: Direct upload to Cloudinary (signed or unsigned preset)
       try {
         const cldResult = await uploadPdfToCloudinary({
           file,
@@ -239,7 +245,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         }
       }
 
-      // Secondary: Server upload endpoint (which uploads to Cloudinary if server secrets exist, else local storage)
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       if (!idToken) {
         throw new Error(
@@ -325,28 +330,61 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return;
     }
 
-    const actorUid = auth.currentUser?.uid || user.uid;
-    if (!actorUid) return;
+    const actorUid = auth.currentUser?.uid || user.uid || 'offline_user';
+    const bookId = editing ? editing.id : `book_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const cleanTitleBn = (form.titleBn.trim() || form.titleEn.trim()).slice(0, 240);
+    const cleanTitleEn = (form.titleEn.trim() || form.titleBn.trim()).slice(0, 240);
+    const cleanTargetClass =
+      form.visibility === 'Specific_Class' ? form.targetClass.trim().slice(0, 40) : '';
+
+    const bookRecord: LibraryBook = {
+      id: bookId,
+      titleBn: cleanTitleBn,
+      titleEn: cleanTitleEn,
+      author: form.author.trim().slice(0, 160),
+      category: form.category,
+      description: form.description.trim().slice(0, 1000),
+      visibility: form.visibility,
+      targetClass: cleanTargetClass,
+      coverUrl: form.coverUrl.trim().slice(0, 1000),
+      coverPublicId: form.coverPublicId.trim().slice(0, 300),
+      pdfUrl: form.pdfUrl.trim().slice(0, 1000),
+      pdfFileName: (form.pdfFileName.trim() || 'book.pdf').slice(0, 240),
+      pdfSizeBytes: Math.max(0, Number(form.pdfSizeBytes) || 0),
+      published: form.published,
+      createdBy: editing?.createdBy || actorUid,
+      createdAt: editing?.createdAt,
+    };
+
+    if (effectiveOffline) {
+      await enqueueOperation({
+        type: 'library',
+        action: editing ? 'update' : 'create',
+        docId: bookId,
+        payload: bookRecord as unknown as Record<string, unknown>,
+      });
+      onLocalBooksChange?.((prev) =>
+        editing ? prev.map((b) => (b.id === bookId ? bookRecord : b)) : [bookRecord, ...prev]
+      );
+      await onPendingChanged?.();
+      setShowModal(false);
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'bn'
+            ? `"${cleanTitleBn}" অফলাইনে সংরক্ষিত হয়েছে — অনলাইন হলে সিঙ্ক হবে।`
+            : `"${cleanTitleEn}" saved offline — will sync when online.`,
+      });
+      return;
+    }
+
+    if (!auth.currentUser?.uid && !user.uid) return;
 
     setSaving(true);
     try {
       const now = serverTimestamp();
-      const bookId = editing ? editing.id : `book_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const payload: Record<string, unknown> = {
-        titleBn: (form.titleBn.trim() || form.titleEn.trim()).slice(0, 240),
-        titleEn: (form.titleEn.trim() || form.titleBn.trim()).slice(0, 240),
-        author: form.author.trim().slice(0, 160),
-        category: form.category,
-        description: form.description.trim().slice(0, 1000),
-        visibility: form.visibility,
-        targetClass:
-          form.visibility === 'Specific_Class' ? form.targetClass.trim().slice(0, 40) : '',
-        coverUrl: form.coverUrl.trim().slice(0, 1000),
-        coverPublicId: form.coverPublicId.trim().slice(0, 300),
-        pdfUrl: form.pdfUrl.trim().slice(0, 1000),
-        pdfFileName: (form.pdfFileName.trim() || 'book.pdf').slice(0, 240),
-        pdfSizeBytes: Math.max(0, Number(form.pdfSizeBytes) || 0),
-        published: form.published,
+        ...bookRecord,
         updatedAt: now,
       };
 
@@ -364,7 +402,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         action: editing ? 'UPDATE_LIBRARY_BOOK' : 'ADD_LIBRARY_BOOK',
         module: 'library_books',
         targetId: bookId,
-        summary: `${editing ? 'Updated' : 'Added'} library book "${payload.titleEn}" (${form.visibility})`.slice(
+        summary: `${editing ? 'Updated' : 'Added'} library book "${cleanTitleEn}" (${form.visibility})`.slice(
           0,
           500
         ),
@@ -380,10 +418,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         type: 'ok',
         text:
           lang === 'bn'
-            ? `"${payload.titleBn}" সফলভাবে লাইব্রেরীতে সংরক্ষিত হয়েছে।`
-            : `"${payload.titleEn}" saved to library.`,
+            ? `"${cleanTitleBn}" সফলভাবে লাইব্রেরীতে সংরক্ষিত হয়েছে।`
+            : `"${cleanTitleEn}" saved to library.`,
       });
     } catch (err) {
+      if (effectiveOffline) {
+        await enqueueOperation({
+          type: 'library',
+          action: editing ? 'update' : 'create',
+          docId: bookId,
+          payload: bookRecord as unknown as Record<string, unknown>,
+        });
+        onLocalBooksChange?.((prev) =>
+          editing ? prev.map((b) => (b.id === bookId ? bookRecord : b)) : [bookRecord, ...prev]
+        );
+        await onPendingChanged?.();
+        setShowModal(false);
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `"${cleanTitleBn}" অফলাইনে সংরক্ষিত হয়েছে — অনলাইন হলে সিঙ্ক হবে।`
+              : `"${cleanTitleEn}" saved offline — will sync when online.`,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setFormError(msg);
       if (msg.toLowerCase().includes('permission')) {
@@ -395,13 +454,52 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const handleDelete = async (book: LibraryBook) => {
+    if (effectiveOffline) {
+      await enqueueOperation({
+        type: 'library',
+        action: 'delete',
+        docId: book.id,
+        payload: { id: book.id },
+      });
+      onLocalBooksChange?.((prev) => prev.filter((b) => b.id !== book.id));
+      await onPendingChanged?.();
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'bn'
+            ? 'বইটি অফলাইনে মুছে ফেলা হয়েছে — অনলাইন হলে সিঙ্ক হবে।'
+            : 'Book queued for deletion offline.',
+      });
+      return;
+    }
+
     try {
-      await deleteDoc(doc(db, 'library_books', book.id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'library_books', book.id));
+      await batch.commit();
       setFeedback({
         type: 'ok',
         text: lang === 'bn' ? 'বইটি লাইব্রেরী থেকে মুছে ফেলা হয়েছে।' : 'Book deleted from library.',
       });
     } catch (err) {
+      if (effectiveOffline) {
+        await enqueueOperation({
+          type: 'library',
+          action: 'delete',
+          docId: book.id,
+          payload: { id: book.id },
+        });
+        onLocalBooksChange?.((prev) => prev.filter((b) => b.id !== book.id));
+        await onPendingChanged?.();
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? 'বইটি অফলাইনে মুছে ফেলা হয়েছে — অনলাইন হলে সিঙ্ক হবে।'
+              : 'Book queued for deletion offline.',
+        });
+        return;
+      }
       handleFirestoreError(err, OperationType.DELETE, `library_books/${book.id}`);
     }
   };
@@ -524,7 +622,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {/* Search & Category Filter */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[220px] max-w-sm">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -551,7 +648,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </select>
       </div>
 
-      {/* Books Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
         {visibleBooks.map((book) => (
           <div
@@ -677,7 +773,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         )}
       </div>
 
-      {/* Add / Edit Book Modal */}
       {showModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <form
@@ -750,7 +845,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </select>
               </div>
 
-              {/* Audience Visibility Dropdown */}
               <div>
                 <label className="block mb-1 font-semibold text-emerald-900 dark:text-emerald-400">
                   {lang === 'bn' ? 'কে কে এই বই দেখতে পারবে? (ড্রপডাউন)' : 'Who Can View This Book?'}
@@ -813,7 +907,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
             </div>
 
-            {/* Optional Cover Image Upload */}
             <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-slate-800 dark:text-slate-200">
@@ -850,7 +943,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               />
             </div>
 
-            {/* PDF Upload Section */}
             <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/70 dark:bg-slate-950/40">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -953,7 +1045,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {/* In-App PDF Reader Modal */}
       {previewBook && previewBlobUrl && (
         <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-5xl w-full h-[90vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
