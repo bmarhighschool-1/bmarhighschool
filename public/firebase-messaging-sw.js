@@ -1,22 +1,5 @@
 
-/* School Management Platform - PWA & Background Web Push Service Worker */
-const CACHE_NAME = 'bmar-school-pwa-v1';
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['/', '/manifest.json'])).catch(() => {})
-  );
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
-});
-
+// public/firebase-messaging-sw.js (লাইন ২০ - ৩২ প্রতিস্থাপন করুন)
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -26,9 +9,32 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).catch(() => caches.match('/') || caches.match('/index.html'))
+      fetch(req)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
+          return res;
+        })
+        .catch(() => caches.match('/') || caches.match('/index.html'))
     );
+    return;
   }
+
+  // স্ট্যাটিক অ্যাসেট (JS, CSS, Images, Fonts) ক্যাশ করা
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      const networkFetch = fetch(req)
+        .then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => cached);
+      return cached || networkFetch;
+    })
+  );
 });
 
 self.addEventListener('push', (event) => {
