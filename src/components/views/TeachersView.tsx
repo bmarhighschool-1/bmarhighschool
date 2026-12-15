@@ -34,6 +34,7 @@ import {
   hasPermission,
   mapTeacherCategoryToUserRole,
 } from '../../lib/permissions';
+import { enqueueOperation, type SecondaryWriteSpec } from '../../lib/offlineSync';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { StandardIdCard } from '../StandardIdCard';
 import { MessengerPushCard } from '../MessengerPushCard';
@@ -59,7 +60,11 @@ interface TeachersViewProps {
   qrTokens: QrToken[];
   messages: SchoolMessage[];
   portalToken?: string | null;
+  isOffline?: boolean;
   onPortalSyncSuccess?: () => void | Promise<void>;
+  onPendingChanged?: () => void | Promise<void>;
+  onLocalTeachersChange?: React.Dispatch<React.SetStateAction<TeacherPrivateRecord[]>>;
+  onLocalQrTokensChange?: React.Dispatch<React.SetStateAction<QrToken[]>>;
   onOpenSettings: () => void;
   onStartDailyEval?: (subject?: string, classSection?: string) => void;
 }
@@ -73,7 +78,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   qrTokens,
   messages,
   portalToken,
+  isOffline = false,
   onPortalSyncSuccess,
+  onPendingChanged,
+  onLocalTeachersChange,
+  onLocalQrTokensChange,
   onOpenSettings,
   onStartDailyEval,
 }) => {
@@ -129,6 +138,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   const canManageTeachers = hasPermission(user, settings, 'teachers_manage');
   const isSuperAdmin = user.role === 'super_admin';
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
 
   const activeToken = selectedTeacher
     ? qrTokens.find((q) => q.studentId === selectedTeacher.id && q.active)
@@ -379,6 +389,95 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         return;
       }
 
+      // অফলাইন মোডে pending_ops কিউতে সংরক্ষণ ও লোকাল স্টেট আপডেট
+      if (effectiveOffline) {
+        const secondaryWrites: SecondaryWriteSpec[] = [
+          {
+            collection: 'teacher_public_profiles',
+            docId: id,
+            data: {
+              teacherCode: privatePayload.teacherCode,
+              roleType: form.roleType,
+              nameBn: privatePayload.nameBn,
+              nameEn: privatePayload.nameEn,
+              designationBn: privatePayload.designationBn,
+              designationEn: privatePayload.designationEn,
+              subject: privatePayload.subject,
+              qualification: privatePayload.qualification,
+              experience: privatePayload.experience,
+              joiningDate: privatePayload.joiningDate,
+              bioBn: privatePayload.bioBn,
+              bioEn: privatePayload.bioEn,
+              photoUrl: privatePayload.photoUrl,
+              cloudinaryPublicId: privatePayload.cloudinaryPublicId,
+              assignedClasses,
+              status:
+                form.status === 'Active' && (form.roleType === 'scanner' || form.roleType === 'parent')
+                  ? 'Inactive'
+                  : privatePayload.status,
+              updatedBy: user.uid,
+            },
+          },
+        ];
+
+        if (qrPayload) {
+          const { id: _dropQrId, ...qrFirestoreFields } = qrPayload;
+          void _dropQrId;
+          secondaryWrites.push({
+            collection: 'qr_tokens',
+            docId: qrTokenId,
+            data: {
+              ...qrFirestoreFields,
+              createdBy: user.uid,
+            },
+          });
+        }
+
+        await enqueueOperation({
+          type: 'teacher',
+          action: editing ? 'update' : 'create',
+          docId: id,
+          payload: {
+            ...privatePayload,
+            createdBy: editing?.createdBy || user.uid,
+            updatedBy: user.uid,
+          },
+          secondaryWrites,
+        });
+
+        const nextTeacherRecord: TeacherPrivateRecord = {
+          ...(editing || ({} as TeacherPrivateRecord)),
+          ...(privatePayload as unknown as TeacherPrivateRecord),
+          id,
+        };
+
+        onLocalTeachersChange?.((prev) => {
+          const exists = prev.some((item) => item.id === id);
+          if (exists) {
+            return prev.map((item) => (item.id === id ? nextTeacherRecord : item));
+          }
+          return [nextTeacherRecord, ...prev];
+        });
+
+        if (qrPayload) {
+          onLocalQrTokensChange?.((prev) => [
+            {
+              ...(qrPayload as unknown as QrToken),
+              id: qrTokenId,
+            },
+            ...prev,
+          ]);
+        }
+
+        if (selectedTeacher?.id === id) {
+          setSelectedTeacher(nextTeacherRecord);
+        }
+
+        await onPendingChanged?.();
+        setShowModal(false);
+        return;
+      }
+
       const prevLinks = JSON.stringify(editing?.linkedStudentIds || []);
       const nextLinks = JSON.stringify(linkedStudentsClean);
       const needsCredUpdate =
@@ -492,34 +591,97 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       await batch.commit();
       setShowModal(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'teachers');
+      if (effectiveOffline) {
+        await enqueueOperation({
+          type: 'teacher',
+          action: editing ? 'update' : 'create',
+          docId: editing ? editing.id : `tch_${Date.now()}`,
+          payload: {
+            teacherCode: form.teacherCode.trim(),
+            roleType: form.roleType,
+            nameBn: form.nameBn.trim(),
+            nameEn: form.nameEn.trim(),
+            designationBn: form.designationBn.trim(),
+            designationEn: form.designationEn.trim(),
+            subject: form.subject.trim(),
+            phone: form.phone.trim(),
+            status: form.status,
+            createdBy: user.uid,
+          },
+        });
+        await onPendingChanged?.();
+        setShowModal(false);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'teachers');
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const handleRegenerateTeacherQr = async (item: TeacherPrivateRecord) => {
-    try {
-      const newToken = `QR_${item.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
-      const qrTokenPayload = {
-        id: newToken,
-        token: newToken,
-        holderType: item.roleType,
-        studentId: item.id,
-        studentCode: item.teacherCode,
-        nameBn: item.nameBn,
-        nameEn: item.nameEn,
-        className: item.roleType === 'teacher' ? 'Faculty' : getCategoryLabel(item.roleType, 'en'),
-        section: item.subject.slice(0, 35) || 'General',
-        roll: item.teacherCode.slice(0, 20),
-        designationBn: item.designationBn,
-        designationEn: item.designationEn,
-        subject: item.subject,
-        ownerUid: item.ownerUid || '',
-        photoUrl: item.photoUrl || '',
-        active: true,
-      };
+    const newToken = `QR_${item.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
+    const qrTokenPayload = {
+      id: newToken,
+      token: newToken,
+      holderType: item.roleType,
+      studentId: item.id,
+      studentCode: item.teacherCode,
+      nameBn: item.nameBn,
+      nameEn: item.nameEn,
+      className: item.roleType === 'teacher' ? 'Faculty' : getCategoryLabel(item.roleType, 'en'),
+      section: item.subject.slice(0, 35) || 'General',
+      roll: item.teacherCode.slice(0, 20),
+      designationBn: item.designationBn,
+      designationEn: item.designationEn,
+      subject: item.subject,
+      ownerUid: item.ownerUid || '',
+      photoUrl: item.photoUrl || '',
+      active: true,
+    };
 
+    if (effectiveOffline && !portalToken) {
+      const oldActiveTokens = qrTokens.filter((q) => q.studentId === item.id && q.active);
+      const secondaryWrites: SecondaryWriteSpec[] = [
+        ...oldActiveTokens.map((oldToken) => ({
+          collection: 'qr_tokens',
+          docId: oldToken.id,
+          data: { active: false },
+        })),
+        {
+          collection: 'qr_tokens',
+          docId: newToken,
+          data: {
+            ...qrTokenPayload,
+            createdBy: user.uid,
+          },
+        },
+      ];
+
+      await enqueueOperation({
+        type: 'teacher',
+        action: 'update',
+        docId: item.id,
+        payload: {
+          updatedBy: user.uid,
+          qrToken: newToken,
+        },
+        secondaryWrites,
+      });
+
+      onLocalQrTokensChange?.((prev) => [
+        {
+          ...(qrTokenPayload as unknown as QrToken),
+          id: newToken,
+        },
+        ...prev.map((q) => (q.studentId === item.id ? { ...q, active: false } : q)),
+      ]);
+
+      await onPendingChanged?.();
+      return;
+    }
+
+    try {
       if (portalToken) {
         const resp = await fetch('/api/portal/teachers', {
           method: 'POST',
@@ -763,6 +925,45 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   const handleDelete = async (item: TeacherPrivateRecord) => {
     if (!canManageTeachers) return;
     if (item.roleType === 'super_admin' && !isSuperAdmin) return;
+
+    if (effectiveOffline) {
+      const secondaryWrites: SecondaryWriteSpec[] = [
+        {
+          collection: 'teacher_public_profiles',
+          docId: item.id,
+          data: {},
+          deleteDoc: true,
+        },
+        ...qrTokens
+          .filter((q) => q.studentId === item.id)
+          .map((tok) => ({
+            collection: 'qr_tokens',
+            docId: tok.id,
+            data: {},
+            deleteDoc: true,
+          })),
+      ];
+
+      await enqueueOperation({
+        type: 'teacher',
+        action: 'delete',
+        docId: item.id,
+        payload: {
+          teacherCode: item.teacherCode,
+          nameEn: item.nameEn,
+        },
+        secondaryWrites,
+      });
+
+      onLocalTeachersChange?.((prev) => prev.filter((tItem) => tItem.id !== item.id));
+      onLocalQrTokensChange?.((prev) => prev.filter((qItem) => qItem.studentId !== item.id));
+      if (selectedTeacher?.id === item.id) {
+        setSelectedTeacher(null);
+      }
+      await onPendingChanged?.();
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       batch.delete(doc(db, 'teachers', item.id));
@@ -1001,7 +1202,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                     {isAdmin && !portalToken && (item.roleType !== 'super_admin' || isSuperAdmin) && (
                       <button
                         type="button"
-                        onClick={() => handleDelete(item)}
+                        onClick={() => void handleDelete(item)}
                         title={t('delete')}
                         className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600"
                       >
@@ -1584,7 +1785,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   qrToken: activeToken?.token,
                 }}
                 qrDataUrl={qrDataUrl}
-                onRegenerateQr={() => handleRegenerateTeacherQr(selectedTeacher)}
+                onRegenerateQr={() => void handleRegenerateTeacherQr(selectedTeacher)}
                 qrActionLabel={
                   activeToken ? t('regenerateQr') : lang === 'bn' ? 'QR তৈরি করুন' : 'Issue QR Token'
                 }
