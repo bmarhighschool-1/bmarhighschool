@@ -437,7 +437,15 @@ export interface NotificationQueueItem {
   recipientPhone?: string;
   studentId?: string;
   channel: 'WhatsApp' | 'Messenger' | 'Push' | 'Both' | 'All';
-  templateType: 'Attendance_Entry' | 'Attendance_Exit_Evaluation' | 'Daily_Evaluation' | 'Absent' | 'Exam_Result' | 'Notice' | 'Fee_Update' | 'Direct_Message';
+  templateType:
+    | 'Attendance_Entry'
+    | 'Attendance_Exit_Evaluation'
+    | 'Daily_Evaluation'
+    | 'Absent'
+    | 'Exam_Result'
+    | 'Notice'
+    | 'Fee_Update'
+    | 'Direct_Message';
   messageBn: string;
   messageEn: string;
   status: 'Pending' | 'Sent' | 'Delivered' | 'Failed';
