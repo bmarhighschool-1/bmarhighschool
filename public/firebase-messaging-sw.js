@@ -1,10 +1,34 @@
-/* School Management Platform - Background Web Push & FCM Service Worker */
-self.addEventListener('install', () => {
+
+/* School Management Platform - PWA & Background Web Push Service Worker */
+const CACHE_NAME = 'bmar-school-pwa-v1';
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(['/', '/manifest.json'])).catch(() => {})
+  );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
+
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req).catch(() => caches.match('/') || caches.match('/index.html'))
+    );
+  }
 });
 
 self.addEventListener('push', (event) => {
@@ -26,7 +50,7 @@ self.addEventListener('push', (event) => {
   const title = payload.title || notif.title || data.title || 'স্কুল নোটিফিকেশন';
   const body = payload.body || notif.body || data.body || 'নতুন বার্তা এসেছে।';
   const url = payload.url || data.url || '/';
-  const icon = payload.icon || notif.icon || '/favicon.ico';
+  const icon = payload.icon || notif.icon || '/src/assets/images/school_crest_emblem_1796501622358.jpg';
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -62,3 +86,4 @@ self.addEventListener('notificationclick', (event) => {
     })
   );
 });
+
