@@ -25,6 +25,7 @@ import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
 } from '../../lib/notifications';
+import { enqueueOperation } from '../../lib/offlineSync';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import type {
   ExamMark,
@@ -41,7 +42,10 @@ interface ExamsResultsViewProps {
   students: StudentPrivateRecord[];
   examMarks: ExamMark[];
   portalToken?: string | null;
+  isOffline?: boolean;
   onPortalSyncSuccess?: () => void | Promise<void>;
+  onPendingChanged?: () => void | Promise<void>;
+  onLocalExamMarksChange?: React.Dispatch<React.SetStateAction<ExamMark[]>>;
 }
 
 function toBnDigits(input: string): string {
@@ -116,11 +120,15 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   students,
   examMarks,
   portalToken,
+  isOffline = false,
   onPortalSyncSuccess,
+  onPendingChanged,
+  onLocalExamMarksChange,
 }) => {
   const t = useT(lang);
   const yearEn = (settings.academicYear || '2026').trim();
   const yearBn = toBnDigits(yearEn);
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
 
   const examPresets = useMemo(() => {
     const base = [
@@ -283,39 +291,73 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
       );
       const targetDocId = matchedLocal?.id || computedDocId;
 
+      if (!canPublish && matchedLocal?.published) {
+        setSaveError(
+          lang === 'bn'
+            ? 'প্রকাশিত নম্বর শুধুমাত্র প্রধান শিক্ষক বা অ্যাডমিন পরিবর্তন করতে পারবেন।'
+            : 'Published marks can only be modified by the Head Teacher or Admin.'
+        );
+        setSaving(false);
+        return;
+      }
+
+      const actorUid = auth.currentUser?.uid || user.uid;
+      const effectivePublished = canPublish ? published : matchedLocal?.published ?? false;
+      const markRecordBase: ExamMark = {
+        id: targetDocId,
+        examId,
+        examNameBn: cleanExamBn,
+        examNameEn: cleanExamEn,
+        academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
+        studentId: stu.id,
+        studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
+        studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
+        studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
+        className: (stu.className || 'Class 9').trim().slice(0, 40),
+        section: (stu.section || 'A').trim().slice(0, 40),
+        roll: String(stu.roll || '01').trim().slice(0, 20),
+        subject: cleanSubject,
+        marksObtained: safeObtained,
+        fullMarks: safeFull,
+        passMarks: safePass,
+        grade,
+        gpa,
+        published: effectivePublished,
+        ownerUid: stu.ownerUid || '',
+        parentUid: stu.parentUid || '',
+        recordedBy: matchedLocal?.recordedBy || actorUid,
+      };
+
+      if (effectiveOffline && !portalToken) {
+        const { id: _dropId, ...markPayload } = markRecordBase;
+        void _dropId;
+        await enqueueOperation({
+          type: 'exam_mark',
+          action: matchedLocal ? 'update' : 'create',
+          docId: targetDocId,
+          payload: markPayload,
+        });
+        onLocalExamMarksChange?.((prev) => {
+          const idx = prev.findIndex((m) => m.id === targetDocId);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = markRecordBase;
+            return next;
+          }
+          return [markRecordBase, ...prev];
+        });
+        await onPendingChanged?.();
+        setSavedNotice(
+          lang === 'bn'
+            ? `অফলাইন কিউতে ${stu.nameBn}-এর ${cleanSubject} নম্বর সংরক্ষিত হয়েছে।`
+            : `Queued ${cleanSubject} marks offline for ${stu.nameEn}.`
+        );
+        return;
+      }
+
       if (portalToken) {
-        if (!canPublish && matchedLocal?.published) {
-          setSaveError(
-            lang === 'bn'
-              ? 'প্রকাশিত নম্বর শুধুমাত্র প্রধান শিক্ষক বা অ্যাডমিন পরিবর্তন করতে পারবেন।'
-              : 'Published marks can only be modified by the Head Teacher or Admin.'
-          );
-          setSaving(false);
-          return;
-        }
-        const payload = {
-          examId,
-          examNameBn: cleanExamBn,
-          examNameEn: cleanExamEn,
-          academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
-          studentId: stu.id,
-          studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
-          studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
-          studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
-          className: (stu.className || 'Class 9').trim().slice(0, 40),
-          section: (stu.section || 'A').trim().slice(0, 40),
-          roll: String(stu.roll || '01').trim().slice(0, 20),
-          subject: cleanSubject,
-          marksObtained: safeObtained,
-          fullMarks: safeFull,
-          passMarks: safePass,
-          grade,
-          gpa,
-          published: canPublish ? published : matchedLocal?.published ?? false,
-          ownerUid: stu.ownerUid || '',
-          parentUid: stu.parentUid || '',
-          recordedBy: matchedLocal?.recordedBy || user.uid,
-        };
+        const { id: _dropId, ...payload } = markRecordBase;
+        void _dropId;
         const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
           headers: {
@@ -329,7 +371,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           throw new Error(errJson.error || 'Failed to save exam mark.');
         }
         await onPortalSyncSuccess?.();
-        const effectivePublished = canPublish ? published : matchedLocal?.published ?? false;
         if (effectivePublished && stu.guardianOptIn && isAnyChannelTemplateEnabled('examResultBn', settings)) {
           const msgBn = formatWhatsappTemplate('examResultBn', settings, {
             name: stu.nameBn || stu.nameEn,
@@ -372,7 +413,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
       const markRef = doc(db, 'exam_marks', targetDocId);
       const existingSnap = await getDoc(markRef).catch(() => null);
 
-      const actorUid = auth.currentUser?.uid || user.uid;
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
@@ -418,27 +458,11 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           });
         }
       } else {
+        const { id: _dropId, ...markPayload } = markRecordBase;
+        void _dropId;
         batch.set(markRef, {
-          examId,
-          examNameBn: cleanExamBn,
-          examNameEn: cleanExamEn,
-          academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
-          studentId: stu.id,
-          studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
-          studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
-          studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
-          className: (stu.className || 'Class 9').trim().slice(0, 40),
-          section: (stu.section || 'A').trim().slice(0, 40),
-          roll: String(stu.roll || '01').trim().slice(0, 20),
-          subject: cleanSubject,
-          marksObtained: safeObtained,
-          fullMarks: safeFull,
-          passMarks: safePass,
-          grade,
-          gpa,
+          ...markPayload,
           published: canPublish ? published : false,
-          ownerUid: stu.ownerUid || '',
-          parentUid: stu.parentUid || '',
           recordedBy: actorUid,
           createdAt: now,
           updatedAt: now,
@@ -456,7 +480,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         createdAt: now,
       });
 
-      const effectivePublished = canPublish ? published : false;
       const shouldNotifyExam =
         effectivePublished &&
         stu.guardianOptIn &&
@@ -537,6 +560,56 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Saved ${cleanSubject} marks for ${stu.nameEn}. Updated student marksheet.`
       );
     } catch (err) {
+      if (effectiveOffline && !portalToken) {
+        const safeFull = Math.min(1000, Math.max(1, Number.isFinite(fullMarks) ? Number(fullMarks) : 100));
+        const safePass = Math.min(1000, Math.max(0, Number.isFinite(passMarks) ? Number(passMarks) : 33));
+        const safeObtained = Math.min(1000, Math.max(0, Number.isFinite(marksObtained) ? Number(marksObtained) : 0));
+        const { grade, gpa } = computeGrade(safeObtained, safeFull, safePass);
+        const examId = toSafeSlug(cleanExamEn, 'exam', 36).slice(0, 60);
+        const subjSlug = toSafeSlug(cleanSubject, 'subj', 24);
+        const fallbackDocId = `${examId}_${stu.id}_${subjSlug}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 120);
+        const offlineRecord: ExamMark = {
+          id: fallbackDocId,
+          examId,
+          examNameBn: cleanExamBn,
+          examNameEn: cleanExamEn,
+          academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
+          studentId: stu.id,
+          studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
+          studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
+          studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
+          className: (stu.className || 'Class 9').trim().slice(0, 40),
+          section: (stu.section || 'A').trim().slice(0, 40),
+          roll: String(stu.roll || '01').trim().slice(0, 20),
+          subject: cleanSubject,
+          marksObtained: safeObtained,
+          fullMarks: safeFull,
+          passMarks: safePass,
+          grade,
+          gpa,
+          published: canPublish ? published : false,
+          recordedBy: auth.currentUser?.uid || user.uid,
+        };
+        const { id: _dropId, ...payload } = offlineRecord;
+        void _dropId;
+        await enqueueOperation({
+          type: 'exam_mark',
+          action: 'create',
+          docId: fallbackDocId,
+          payload,
+        });
+        onLocalExamMarksChange?.((prev) => [offlineRecord, ...prev.filter((m) => m.id !== fallbackDocId)]);
+        await onPendingChanged?.();
+        setSavedNotice(
+          lang === 'bn'
+            ? 'অফলাইনে নম্বর কিউ করা হয়েছে; অনলাইনে আসলে সিঙ্ক হবে।'
+            : 'Marks queued offline; will sync when online.'
+        );
+        return;
+      }
+
       if (portalToken) {
         setSaveError(err instanceof Error ? err.message : 'Failed to save marks.');
       } else {
@@ -573,6 +646,33 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     if (drafts.length === 0) return;
     setBusyAction(true);
     try {
+      if (effectiveOffline && !portalToken) {
+        const draftIds = new Set(drafts.map((d) => d.id));
+        for (const d of drafts) {
+          await enqueueOperation({
+            type: 'exam_mark',
+            action: 'update',
+            docId: d.id,
+            payload: {
+              marksObtained: d.marksObtained,
+              grade: d.grade,
+              gpa: d.gpa,
+              published: true,
+            },
+          });
+        }
+        onLocalExamMarksChange?.((prev) =>
+          prev.map((m) => (draftIds.has(m.id) ? { ...m, published: true } : m))
+        );
+        await onPendingChanged?.();
+        setSavedNotice(
+          lang === 'bn'
+            ? `অফলাইন কিউতে ${drafts.length}টি ফলাফল প্রকাশ মার্ক করা হয়েছে।`
+            : `Queued ${drafts.length} mark record(s) for publish offline.`
+        );
+        return;
+      }
+
       if (portalToken) {
         const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
@@ -753,6 +853,24 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     if (!isAdmin) return;
     setBusyAction(true);
     try {
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'exam_mark',
+          action: 'delete',
+          docId: mark.id,
+          payload: { subject: mark.subject, studentCode: mark.studentCode },
+        });
+        onLocalExamMarksChange?.((prev) => prev.filter((m) => m.id !== mark.id));
+        setConfirmDeleteMarkId(null);
+        await onPendingChanged?.();
+        setSavedNotice(
+          lang === 'bn'
+            ? `অফলাইনে ${mark.subject}-এর নম্বর ডিলিট কিউ করা হয়েছে।`
+            : `Queued ${mark.subject} mark deletion offline.`
+        );
+        return;
+      }
+
       if (portalToken) {
         const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
@@ -848,7 +966,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
     const map = new Map<string, ConsolidatedStudentResult>();
 
-    // When a specific class is selected, include every student in that class so all class members appear
     const seedStudents =
       tableClassFilter === 'All'
         ? students
@@ -910,7 +1027,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     const list: ConsolidatedStudentResult[] = [];
 
     for (const entry of map.values()) {
-      // If All Classes is selected and no exam filter is active, hide students with 0 marks unless searching
       if (tableClassFilter === 'All' && entry.marks.length === 0 && !q) {
         continue;
       }
@@ -1296,7 +1412,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
             </div>
           </div>
 
-          {/* Class Summary Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <p className="text-[11px] text-slate-500">
@@ -1476,7 +1591,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
               </button>
             </div>
 
-            {/* Summary KPI Strip */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 no-print">
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                 <p className="text-[11px] text-slate-500">
@@ -1518,7 +1632,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
               </div>
             </div>
 
-            {/* Modal View Tabs + Quick Publish */}
             <div className="flex flex-wrap items-center justify-between gap-2 no-print">
               <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
                 <button
@@ -1550,7 +1663,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
                 <button
                   type="button"
                   disabled={busyAction}
-                  onClick={() => handlePublishStudentDrafts(inspectedStudentRow.marks)}
+                  onClick={() => void handlePublishStudentDrafts(inspectedStudentRow.marks)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1618,7 +1731,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
                                 <button
                                   type="button"
                                   disabled={busyAction}
-                                  onClick={() => handleDeleteMark(m)}
+                                  onClick={() => void handleDeleteMark(m)}
                                   className="px-2 py-1 rounded bg-rose-700 text-white text-[11px] font-medium"
                                 >
                                   {lang === 'bn' ? 'নিশ্চিত?' : 'Confirm?'}
@@ -1685,5 +1798,3 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     </div>
   );
 };
-
-
