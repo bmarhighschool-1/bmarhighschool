@@ -9,7 +9,14 @@ import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { enqueueOfflineOperation } from '../lib/offlineSync';
 import { pickValidPhone } from '../lib/phone';
-import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../lib/whatsappTemplates';
+import {
+  STANDARD_SCHOOL_SUBJECTS,
+  formatWhatsappTemplate,
+  isAnyChannelTemplateEnabled,
+  isWhatsappTemplateEnabled,
+  resolveMessageTypeConfig,
+} from '../lib/whatsappTemplates';
+import { triggerCentralNotificationAlert } from '../lib/notifications';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -403,6 +410,49 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           throw new Error(errJson.error || `Server error (${resp.status})`);
         }
         await onSaved?.();
+
+        const guardianPolicy = resolveMessageTypeConfig('class_absence_guardian', settings);
+        if (attSendAbsentAlert && guardianPolicy.enabled) {
+          for (const a of absentAlerts) {
+            void triggerCentralNotificationAlert({
+              portalToken,
+              messageType: 'class_absence_guardian',
+              category: 'class_absence',
+              studentId: a.studentId,
+              targetUid: a.recipientUid || undefined,
+              recipientName: a.recipientName,
+              titleBn: `${cleanSubject} — ক্লাস অনুপস্থিতি`,
+              titleEn: `${cleanSubject} — Class Absence`,
+              messageBn: a.messageBn,
+              messageEn: `Your child is absent from ${cleanSubject} class on ${attDate}.`,
+              eventId: `clsabs_${attDate}_${subjectSlug}_${a.studentId}`,
+              eventTime: new Date().toISOString(),
+              showPopup: guardianPolicy.showPopup,
+              pushEnabled: guardianPolicy.pushEnabled,
+            });
+          }
+        }
+        const headPolicy = resolveMessageTypeConfig('class_absence_head', settings);
+        if (headPolicy.enabled) {
+          for (const h of headAlerts) {
+            void triggerCentralNotificationAlert({
+              portalToken,
+              messageType: 'class_absence_head',
+              category: 'school_absence',
+              studentId: h.studentId,
+              targetUid: h.recipientUid || undefined,
+              targetRole: 'head_teacher',
+              recipientName: h.recipientName,
+              titleBn: `${cleanSubject} — স্কুলে প্রবেশ করে ক্লাসে অনুপস্থিত`,
+              titleEn: `${cleanSubject} — Present at Gate, Absent in Class`,
+              messageBn: h.messageBn,
+              eventId: h.docId,
+              eventTime: new Date().toISOString(),
+              showPopup: headPolicy.showPopup,
+              pushEnabled: headPolicy.pushEnabled,
+            });
+          }
+        }
       } else if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         for (const stu of attClassStudents) {
           const isPresent = attChecked[stu.id] !== false;
@@ -677,10 +727,17 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           console.warn('Secondary alert/log write skipped:', metaErr);
         }
 
+        const waGuardianAllowed = isWhatsappTemplateEnabled('classAbsentGuardianBn', settings);
+        const anyGuardianAllowed = isAnyChannelTemplateEnabled('classAbsentGuardianBn', settings);
+        const guardianPolicy = resolveMessageTypeConfig('class_absence_guardian', settings);
+        const waHeadAllowed = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
+        const anyHeadAllowed = isAnyChannelTemplateEnabled('classAbsentHeadBn', settings);
+        const headPolicy = resolveMessageTypeConfig('class_absence_head', settings);
+
         if (settings.whatsappEnabled) {
           const idToken = await auth.currentUser?.getIdToken().catch(() => null);
           if (idToken) {
-            if (attSendAbsentAlert && absentStudents.length > 0) {
+            if (attSendAbsentAlert && waGuardianAllowed && absentStudents.length > 0) {
               for (const stu of absentStudents) {
                 const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
                 if (targetPhone) {
@@ -709,19 +766,73 @@ export const ClassAttendanceConfirmationPanel: React.FC<
                 }
               }
             }
-            for (const htMsg of htPendingWaDispatches) {
-              void fetch('/api/whatsapp/dispatch', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
-                },
-                body: JSON.stringify({
-                  to: htPhone,
-                  message: htMsg,
-                }),
-              });
+            if (waHeadAllowed) {
+              for (const htMsg of htPendingWaDispatches) {
+                void fetch('/api/whatsapp/dispatch', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    to: htPhone,
+                    message: htMsg,
+                  }),
+                });
+              }
             }
+          }
+        }
+
+        if (attSendAbsentAlert && anyGuardianAllowed && absentStudents.length > 0) {
+          for (const stu of absentStudents) {
+            if (!stu.guardianOptIn) continue;
+            const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+              name: stu.nameBn || stu.nameEn,
+              date: attDate,
+              subject: cleanSubject,
+              className: stu.className,
+              section: stu.section,
+              roll: stu.roll,
+              studentCode: stu.studentCode,
+              teacher: user.displayName,
+              school: settings.nameBn,
+            });
+            void triggerCentralNotificationAlert({
+              messageType: 'class_absence_guardian',
+              category: 'class_absence',
+              studentId: stu.id,
+              targetUid: stu.parentUid || stu.ownerUid || undefined,
+              recipientName: stu.guardianName || stu.nameBn || stu.nameEn || 'Guardian',
+              titleBn: `${cleanSubject} — ক্লাস অনুপস্থিতি`,
+              titleEn: `${cleanSubject} — Class Absence`,
+              messageBn,
+              messageEn: `Your child ${stu.nameEn || stu.nameBn} is absent from ${cleanSubject} class on ${attDate}.`,
+              eventId: `clsabs_${attDate}_${subjectSlug}_${stu.id}`,
+              eventTime: new Date().toISOString(),
+              showPopup: guardianPolicy.showPopup,
+              pushEnabled: guardianPolicy.pushEnabled,
+            });
+          }
+        }
+
+        if (anyHeadAllowed && headAbsentAlertsToSend.length > 0) {
+          for (const { stu, messageBn } of headAbsentAlertsToSend) {
+            void triggerCentralNotificationAlert({
+              messageType: 'class_absence_head',
+              category: 'school_absence',
+              studentId: stu.id,
+              targetUid: htRecipientUid || undefined,
+              targetRole: 'head_teacher',
+              recipientName: htRecipientName,
+              titleBn: `${cleanSubject} — স্কুলে প্রবেশ করে ক্লাসে অনুপস্থিত`,
+              titleEn: `${cleanSubject} — Present at Gate, Absent in Class`,
+              messageBn,
+              eventId: `notif_htabs_${attDate}_${subjectSlug}_${stu.id}`,
+              eventTime: new Date().toISOString(),
+              showPopup: headPolicy.showPopup,
+              pushEnabled: headPolicy.pushEnabled,
+            });
           }
         }
       }

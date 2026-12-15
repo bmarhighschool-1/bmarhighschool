@@ -22,6 +22,7 @@ import {
   Loader2,
   AlertTriangle,
   RotateCcw,
+  MessageCircle,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
@@ -60,6 +61,8 @@ interface PublicPortalProps {
   onSignInClick?: () => Promise<string | null> | void;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
   onOpenPortal: () => void;
+  messengerUnreadCount?: number;
+  onOpenMessenger?: () => void;
 }
 
 export const PublicPortal: React.FC<PublicPortalProps> = ({
@@ -82,6 +85,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   onSignInClick,
   onCredentialLogin,
   onOpenPortal,
+  messengerUnreadCount = 0,
+  onOpenMessenger,
 }) => {
   const t = useT(lang);
   const activeBanners = banners.filter((b) => b.active).sort((a, b) => a.order - b.order);
@@ -317,6 +322,22 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
 
           <div className="shrink-0 flex items-center gap-2">
             <PWAInstallButton lang={lang} />
+            {user && onOpenMessenger && (
+              <button
+                type="button"
+                onClick={onOpenMessenger}
+                aria-label={lang === 'bn' ? 'মেসেঞ্জার খুলুন' : 'Open Messenger'}
+                title={lang === 'bn' ? 'কেন্দ্রীয় মেসেঞ্জার' : 'Central Messenger'}
+                className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+              >
+                <MessageCircle className="w-4 h-4" />
+                {messengerUnreadCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shadow-xs">
+                    {messengerUnreadCount > 99 ? '99+' : messengerUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
             {user ? (
               <button
                 type="button"

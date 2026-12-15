@@ -640,6 +640,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         ? pickValidPhone(student?.guardianWhatsapp, student?.guardianPhone)
         : '';
 
+    const eventTimeIso = new Date(nowMs).toISOString();
     const attendancePayload: Omit<AttendanceEvent, 'id'> = {
       personType: holderType,
       studentId: tokenRecord.studentId,
@@ -662,15 +663,53 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       recordedBy: user.uid,
     };
 
-    if (effectiveOffline && !portalToken) {
+    const waTemplateKey =
+      holderType === 'student'
+        ? scanMode === 'Entry'
+          ? 'studentEntryBn'
+          : 'studentExitBn'
+        : 'staffScanBn';
+    const waTemplateAllowed = isWhatsappTemplateEnabled(waTemplateKey, settings);
+    const anyTemplateAllowed = isAnyChannelTemplateEnabled(waTemplateKey, settings);
+    const gateMessageType =
+      holderType === 'student'
+        ? scanMode === 'Entry'
+          ? 'gate_in'
+          : 'gate_out'
+        : 'staff_scan';
+
+    if (effectiveOffline) {
       await enqueueOperation({
         type: 'attendance',
         action: 'create',
         docId: eventId,
         payload: {
           ...attendancePayload,
+          eventTime: eventTimeIso,
           deviceId: activeDevice?.id || 'offline_device',
           deviceName: activeDevice?.name || 'Offline Scanner',
+          _portalRawToken: portalToken ? cleanToken : undefined,
+          _portalScanMode: portalToken ? scanMode : undefined,
+          _gateAlertMeta: anyTemplateAllowed
+            ? {
+                messageType: gateMessageType,
+                studentId: tokenRecord.studentId,
+                studentNameBn: tokenRecord.nameBn,
+                studentNameEn: tokenRecord.nameEn,
+                scanMode,
+                eventId: operationId,
+                eventTime: eventTimeIso,
+                messageBn: msgBn,
+                messageEn: msgEn,
+                recipientName:
+                  holderType === 'student'
+                    ? student?.guardianName || tokenRecord.nameBn
+                    : 'Head Teacher',
+                ownerUid,
+                parentUid,
+                guardianOptIn: holderType === 'student' ? Boolean(student?.guardianOptIn) : true,
+              }
+            : null,
         },
       });
       onLocalAttendanceChange?.((prev) => [{ id: eventId, ...attendancePayload }, ...prev]);
@@ -686,15 +725,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       return;
     }
 
-    const waTemplateKey =
-      holderType === 'student'
-        ? scanMode === 'Entry'
-          ? 'studentEntryBn'
-          : 'studentExitBn'
-        : 'staffScanBn';
-    const waTemplateAllowed = isWhatsappTemplateEnabled(waTemplateKey, settings);
-    const anyTemplateAllowed = isAnyChannelTemplateEnabled(waTemplateKey, settings);
-
     try {
       if (portalToken) {
         const resp = await fetch('/api/portal/qr-scan', {
@@ -706,6 +736,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           body: JSON.stringify({
             rawToken: cleanToken,
             scanMode,
+            eventId: operationId,
+            eventTime: eventTimeIso,
             deviceId: activeDevice?.id || 'web_scanner',
             deviceName: activeDevice?.name || 'Web Kiosk Scanner',
             isLate,
@@ -912,6 +944,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             titleBn: scanMode === 'Entry' ? 'স্কুলে প্রবেশ' : 'স্কুল ত্যাগ',
             messageBn: safeMsgBn,
             skipWhatsapp: true,
+            skipCentralAlert: true,
           }).then((mcRes) => {
             if (!primaryMultiNotifId) return;
             const patch: Record<string, unknown> = {
@@ -937,6 +970,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             titleBn: 'শিক্ষক ও কর্মচারী উপস্থিতি',
             messageBn: safeMsgBn,
             skipWhatsapp: true,
+            skipCentralAlert: true,
           }).then((mcRes) => {
             if (!primaryMultiNotifId) return;
             const patch: Record<string, unknown> = {
@@ -955,6 +989,39 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             void updateDoc(doc(db, 'notification_queue', primaryMultiNotifId), patch).catch(() => {});
           });
         }
+      }
+
+      if (anyTemplateAllowed && (holderType !== 'student' || student?.guardianOptIn !== false)) {
+        void auth?.currentUser
+          ?.getIdToken()
+          .then((fbToken) => {
+            if (!fbToken) return;
+            return fetch('/api/central-messenger/gate-alert', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${fbToken}`,
+              },
+              body: JSON.stringify({
+                messageType: gateMessageType,
+                studentId: tokenRecord.studentId,
+                studentNameBn: tokenRecord.nameBn,
+                studentNameEn: tokenRecord.nameEn,
+                scanMode,
+                eventId: operationId,
+                eventTime: eventTimeIso,
+                messageBn: safeMsgBn,
+                messageEn: safeMsgEn,
+                recipientName:
+                  holderType === 'student'
+                    ? student?.guardianName || tokenRecord.nameBn
+                    : 'Head Teacher',
+                ownerUid,
+                parentUid,
+              }),
+            });
+          })
+          .catch(() => {});
       }
 
       const staffNotifLine =

@@ -66,6 +66,7 @@ import {
   normalizeWhatsappDigits,
 } from '../../lib/phone';
 import {
+  CENTRAL_MESSAGE_TYPE_CATALOG,
   DEFAULT_SCHOOL_CLASSES,
   DEFAULT_WHATSAPP_TEMPLATES,
   getConfiguredSubjectsEntry,
@@ -73,6 +74,7 @@ import {
   STANDARD_SCHOOL_SUBJECTS,
   WHATSAPP_TEMPLATE_META,
 } from '../../lib/whatsappTemplates';
+import { CentralNotificationAdminPanel } from './CentralNotificationAdminPanel';
 import {
   cleanMessengerPageUsername,
   dispatchMultiChannelNotification,
@@ -86,12 +88,14 @@ import {
 } from '../../lib/notifications';
 import {
   type AuditLog,
+  type CentralMessengerBootstrapResponse,
   type GuardianMessengerRecord,
   type Language,
   type MessengerLogItem,
   type MessengerSettingsDoc,
   type NotificationQueueItem,
   type QrToken,
+  type SchoolNotificationPolicy,
   type SchoolSettings,
   type StudentPrivateRecord,
   type TeacherPrivateRecord,
@@ -173,6 +177,8 @@ interface SettingsAndLogsViewProps {
   };
   portalToken?: string | null;
   onPortalSyncSuccess?: () => void | Promise<void>;
+  centralBootstrap?: CentralMessengerBootstrapResponse | null;
+  onRefreshCentralBootstrap?: () => Promise<void>;
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
     cloudinaryUnsignedReady?: boolean;
@@ -212,6 +218,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   serverCapabilities,
   portalToken,
   onPortalSyncSuccess,
+  centralBootstrap = null,
+  onRefreshCentralBootstrap,
   onCapabilitiesChange,
 }) => {
   const t = useT(lang);
@@ -267,7 +275,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   } | null>(null);
 
   const [subTab, setSubTab] = useState<
-    'general' | 'integrations' | 'firebase' | 'whatsapp' | 'messenger' | 'roles' | 'audit'
+    'general' | 'integrations' | 'firebase' | 'whatsapp' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
   >('general');
   const [form, setForm] = useState<SchoolSettings>({
     ...settings,
@@ -844,6 +852,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           acc[cleanCls] = cleanSubjects;
           return acc;
         }, {}),
+      notificationPolicy: form.notificationPolicy ?? settings.notificationPolicy,
     };
     if (canManageSystem) {
       base.rolePermissions = overridePermissions?.rolePermissions ?? form.rolePermissions ?? {};
@@ -856,6 +865,76 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       }
     }
     return base;
+  };
+
+  const handleSaveCentralPolicy = async (nextPolicy: SchoolNotificationPolicy) => {
+    const nextWhatsappTemplates: WhatsAppTemplates = { ...(form.whatsappTemplates || {}) };
+    const nextDisabled: Partial<Record<keyof WhatsAppTemplates, boolean>> = {
+      ...(form.whatsappTemplatesDisabled || {}),
+    };
+    for (const meta of CENTRAL_MESSAGE_TYPE_CATALOG) {
+      if (!meta.legacyWhatsappKey) continue;
+      const cfg = nextPolicy.messageTypes?.[meta.key];
+      if (cfg) {
+        if (cfg.templateBn && cfg.templateBn.trim()) {
+          nextWhatsappTemplates[meta.legacyWhatsappKey] = cfg.templateBn.trim();
+        }
+        nextDisabled[meta.legacyWhatsappKey] = cfg.enabled === false;
+      }
+    }
+    setForm((prev) => ({
+      ...prev,
+      notificationPolicy: nextPolicy,
+      whatsappTemplates: nextWhatsappTemplates,
+      whatsappTemplatesDisabled: nextDisabled,
+    }));
+    const payload = {
+      ...buildSettingsPayload(),
+      whatsappTemplates: nextWhatsappTemplates,
+      whatsappTemplatesDisabled: nextDisabled,
+      notificationPolicy: nextPolicy,
+    };
+    if (portalToken) {
+      const resp = await fetch('/api/portal/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${portalToken}`,
+        },
+        body: JSON.stringify({
+          payload: {
+            ...payload,
+            updatedBy: user.uid,
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !rJson.ok) {
+        throw new Error(rJson.error || 'Failed to save central policy.');
+      }
+      await onPortalSyncSuccess?.();
+    } else {
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      batch.set(doc(db, 'school_settings', 'main'), {
+        ...payload,
+        updatedBy: user.uid,
+        updatedAt: now,
+      });
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'UPDATE_CENTRAL_NOTIFICATION_POLICY',
+        module: 'school_settings',
+        targetId: 'main',
+        summary: 'Updated Central Messenger & Notification Policy and bilingual templates',
+        actorUid: user.uid,
+        actorEmail: user.email,
+        actorRole: user.role,
+        createdAt: now,
+      });
+      await batch.commit();
+    }
+    await onRefreshCentralBootstrap?.();
   };
 
   const persistPermissionsMatrix = async (
@@ -3179,6 +3258,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             ],
             ['whatsapp', 'MASSEGE QUEUE', canManageSettings],
             ['messenger', lang === 'bn' ? 'Messenger API ও লগ' : 'Messenger API & Logs', canManageSettings],
+            [
+              'centralMessenger',
+              lang === 'bn' ? 'সেন্ট্রাল মেসেঞ্জার ও ঘোষণা' : 'Central Messenger & Policy',
+              canManageSettings,
+            ],
             ['roles', lang === 'bn' ? 'ব্যবহারকারী ও অনুমতি' : 'User Roles & Permissions', canManageSettings || canManageSystem],
             ['audit', 'Audit Logs', canManageSettings],
           ] as const
@@ -7985,6 +8069,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             );
           })()}
         </div>
+      )}
+
+      {subTab === 'centralMessenger' && canManageSettings && (
+        <CentralNotificationAdminPanel
+          lang={lang}
+          settings={settings}
+          students={students}
+          bootstrap={centralBootstrap}
+          onRefreshBootstrap={async () => {
+            if (onRefreshCentralBootstrap) await onRefreshCentralBootstrap();
+          }}
+          onSavePolicy={handleSaveCentralPolicy}
+          getAuthHeaders={async (): Promise<Record<string, string>> => {
+            const bearer = await getActiveBearerToken(portalToken);
+            return bearer ? { Authorization: `Bearer ${bearer}` } : {};
+          }}
+        />
       )}
 
       {subTab === 'audit' && (

@@ -71,6 +71,23 @@ export interface PendingUploadItem {
   updatedAtIso?: string;
 }
 
+export interface PendingMessengerMessage {
+  clientMessageId: string;
+  conversationId: string;
+  conversationType: 'direct' | 'group' | 'class_broadcast';
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  text: string;
+  wordCount: number;
+  clientCreatedAt: string;
+  payload: Record<string, unknown>;
+  status: SyncStatus;
+  retryCount?: number;
+  errorMessage?: string;
+  updatedAtIso?: string;
+}
+
 interface SchoolOfflineDB extends DBSchema {
   cache: {
     key: string;
@@ -88,13 +105,25 @@ interface SchoolOfflineDB extends DBSchema {
     key: string;
     value: PendingUploadItem;
   };
+  pending_messages: {
+    key: string;
+    value: PendingMessengerMessage;
+  };
+  messenger_cache: {
+    key: string;
+    value: {
+      key: string;
+      updatedAtIso: string;
+      data: unknown;
+    };
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<SchoolOfflineDB>> | null = null;
 
 function getOfflineDb() {
   if (!dbPromise) {
-    dbPromise = openDB<SchoolOfflineDB>('provati-school-offline-v2', 2, {
+    dbPromise = openDB<SchoolOfflineDB>('provati-school-offline-v2', 3, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('cache')) {
           db.createObjectStore('cache', { keyPath: 'key' });
@@ -104,6 +133,12 @@ function getOfflineDb() {
         }
         if (!db.objectStoreNames.contains('pending_uploads')) {
           db.createObjectStore('pending_uploads', { keyPath: 'uploadId' });
+        }
+        if (!db.objectStoreNames.contains('pending_messages')) {
+          db.createObjectStore('pending_messages', { keyPath: 'clientMessageId' });
+        }
+        if (!db.objectStoreNames.contains('messenger_cache')) {
+          db.createObjectStore('messenger_cache', { keyPath: 'key' });
         }
       },
     }).catch((err) => {
@@ -299,3 +334,98 @@ export async function clearSyncedUploads(): Promise<void> {
     // Ignore storage errors
   }
 }
+
+export async function enqueuePendingMessengerMessage(
+  item: Omit<PendingMessengerMessage, 'status' | 'updatedAtIso'>
+): Promise<void> {
+  const db = await getOfflineDb();
+  const existing = await db.get('pending_messages', item.clientMessageId).catch(() => null);
+  if (existing) return; // Deduplicate by clientMessageId
+  await db.put('pending_messages', {
+    ...item,
+    status: 'Pending',
+    retryCount: item.retryCount ?? 0,
+    updatedAtIso: new Date().toISOString(),
+  });
+}
+
+export async function listPendingMessengerMessages(): Promise<PendingMessengerMessage[]> {
+  try {
+    const db = await getOfflineDb();
+    const all = await db.getAll('pending_messages');
+    return all.sort((a, b) => a.clientCreatedAt.localeCompare(b.clientCreatedAt));
+  } catch {
+    return [];
+  }
+}
+
+export async function updatePendingMessengerMessageStatus(
+  clientMessageId: string,
+  status: SyncStatus,
+  errorMessage?: string
+): Promise<void> {
+  try {
+    const db = await getOfflineDb();
+    const existing = await db.get('pending_messages', clientMessageId);
+    if (!existing) return;
+    await db.put('pending_messages', {
+      ...existing,
+      status,
+      retryCount: status === 'Failed' ? (existing.retryCount ?? 0) + 1 : existing.retryCount ?? 0,
+      errorMessage,
+      updatedAtIso: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function clearSyncedMessengerMessages(): Promise<void> {
+  try {
+    const db = await getOfflineDb();
+    const all = await db.getAll('pending_messages');
+    await Promise.all(
+      all
+        .filter((m) => m.status === 'Synced')
+        .map((m) => db.delete('pending_messages', m.clientMessageId))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function setMessengerCacheSnapshot(key: string, data: unknown): Promise<void> {
+  try {
+    const db = await getOfflineDb();
+    await db.put('messenger_cache', {
+      key,
+      updatedAtIso: new Date().toISOString(),
+      data,
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function getMessengerCacheSnapshot<T>(key: string): Promise<T | null> {
+  try {
+    const db = await getOfflineDb();
+    const rec = await db.get('messenger_cache', key);
+    return (rec?.data as T) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function removePendingMessengerMessage(clientMessageId: string): Promise<void> {
+  try {
+    const db = await getOfflineDb();
+    await db.delete('pending_messages', clientMessageId);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export const saveMessengerCache = setMessengerCacheSnapshot;
+export const loadMessengerCache = getMessengerCacheSnapshot;
+

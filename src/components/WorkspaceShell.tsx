@@ -17,6 +17,7 @@ import {
   Moon,
   Sun,
   Library,
+  MessageCircle,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
@@ -51,6 +52,8 @@ interface WorkspaceShellProps {
   isCredentialSession?: boolean;
   onBackToPublic: () => void;
   onSignOut: () => void;
+  messengerUnreadCount?: number;
+  onOpenMessenger?: () => void;
   children: React.ReactNode;
 }
 
@@ -67,6 +70,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   pendingCount,
   onBackToPublic,
   onSignOut,
+  messengerUnreadCount = 0,
+  onOpenMessenger,
   children,
 }) => {
   const t = useT(lang);
@@ -273,14 +278,38 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4 text-xs shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 text-xs shrink-0">
             <PWAInstallButton lang={lang} compact />
             {isOffline && (
               <span className="font-semibold text-amber-700 dark:text-amber-400">
                 Offline ({pendingCount} pending)
               </span>
             )}
-            <span className="hidden sm:inline text-slate-500">
+            {onOpenMessenger && (
+              <button
+                type="button"
+                onClick={onOpenMessenger}
+                aria-label={lang === 'bn' ? 'মেসেঞ্জার খুলুন' : 'Open Messenger'}
+                title={lang === 'bn' ? 'কেন্দ্রীয় মেসেঞ্জার' : 'Central Messenger'}
+                className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+              >
+                <MessageCircle className="w-4 h-4" />
+                {messengerUnreadCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shadow-xs">
+                    {messengerUnreadCount > 99 ? '99+' : messengerUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBackToPublic}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900 font-medium whitespace-nowrap shrink-0"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{t('publicSite')}</span>
+            </button>
+            <span className="hidden md:inline text-slate-500">
               {user.displayName} ·{' '}
               <strong className="text-slate-800 dark:text-slate-200">
                 {getCategoryLabel(user.role, lang)}

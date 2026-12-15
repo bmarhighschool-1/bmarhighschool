@@ -202,7 +202,7 @@ service cloud.firestore {
           'whatsappEnabled', 'messengerEnabled', 'pushEnabled', 'messengerPageUsername',
           'messengerEnforce24hWindow', 'messengerAllowTagFallback', 'messengerDefaultTag', 'pushConfig',
           'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'whatsappTemplatesDisabled',
-          'classSubjects', 'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
+          'notificationPolicy', 'classSubjects', 'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
         isValidReqStr(data, 'nameEn', 1, 200) &&
@@ -280,6 +280,10 @@ service cloud.firestore {
             'classAbsentGuardianBn', 'classAbsentHeadBn', 'examResultBn', 'feeUpdateBn',
             'noticeAlertBn', 'directMessageBn'
           ])
+        )) &&
+        (!('notificationPolicy' in data) || (
+          data.notificationPolicy is map &&
+          data.notificationPolicy.size() <= 20
         )) &&
         (!('classSubjects' in data) || (
           data.classSubjects is map &&
@@ -935,6 +939,231 @@ service cloud.firestore {
         isValidOptStr(data, 'receivedAt', 40);
     }
 
+    function isTextOnlySafe(val, maxLen) {
+      return val is string &&
+        val.size() >= 1 &&
+        val.size() <= maxLen &&
+        !val.matches('.*<[a-zA-Z!/][^>]*>.*') &&
+        !val.matches('.*([jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]|[vV][bB][sS][cC][rR][iI][pP][tT]):.*');
+    }
+
+    function isValidMessengerConversation(data) {
+      return data.keys().hasAll(['type', 'title', 'participantUids', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'type', 'title', 'participantUids', 'participantNames', 'participantRoles',
+          'adminUids', 'className', 'section', 'includeParentsCopy',
+          'lastMessageText', 'lastMessageAt', 'lastSenderUid', 'lastSenderName',
+          'unreadByUid', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.type in ['direct', 'group', 'class_broadcast'] &&
+        isTextOnlySafe(data.title, 160) &&
+        data.participantUids is list &&
+        data.participantUids.size() >= 1 &&
+        data.participantUids.size() <= 100 &&
+        isValidId(data.participantUids[0]) &&
+        (!('participantNames' in data) || (data.participantNames is map && data.participantNames.size() <= 100)) &&
+        (!('participantRoles' in data) || (data.participantRoles is map && data.participantRoles.size() <= 100)) &&
+        (!('adminUids' in data) || (data.adminUids is list && data.adminUids.size() <= 30 && (data.adminUids.size() == 0 || isValidId(data.adminUids[0])))) &&
+        isValidOptStr(data, 'className', 40) &&
+        isValidOptStr(data, 'section', 40) &&
+        (!('includeParentsCopy' in data) || data.includeParentsCopy is bool) &&
+        isValidOptStr(data, 'lastMessageText', 300) &&
+        isValidOptStr(data, 'lastMessageAt', 40) &&
+        isValidOptStr(data, 'lastSenderUid', 128) &&
+        isValidOptStr(data, 'lastSenderName', 160) &&
+        (!('unreadByUid' in data) || (data.unreadByUid is map && data.unreadByUid.size() <= 100)) &&
+        isValidId(data.createdBy) &&
+        isValidDateOrTs(data.createdAt) &&
+        isValidDateOrTs(data.updatedAt);
+    }
+
+    function isValidMessengerMessage(data) {
+      return data.keys().hasAll(['conversationId', 'conversationType', 'senderUid', 'senderName', 'senderRole', 'text', 'wordCount', 'createdAt']) &&
+        data.keys().hasOnly([
+          'clientMessageId', 'conversationId', 'conversationType', 'senderUid', 'senderName',
+          'senderRole', 'text', 'wordCount', 'category', 'readByUids', 'read',
+          'clientCreatedAt', 'eventTime', 'serverSyncTime', 'createdAt'
+        ]) &&
+        isValidOptStr(data, 'clientMessageId', 128) &&
+        isValidId(data.conversationId) &&
+        data.conversationType in ['direct', 'group', 'class_broadcast'] &&
+        isValidId(data.senderUid) &&
+        isValidReqStr(data, 'senderName', 1, 160) &&
+        isValidReqStr(data, 'senderRole', 1, 60) &&
+        isTextOnlySafe(data.text, 3000) &&
+        data.wordCount is number && data.wordCount >= 1 && data.wordCount <= 200 &&
+        isValidOptStr(data, 'category', 40) &&
+        (!('readByUids' in data) || (data.readByUids is list && data.readByUids.size() <= 100 && (data.readByUids.size() == 0 || isValidId(data.readByUids[0])))) &&
+        (!('read' in data) || data.read is bool) &&
+        isValidOptStr(data, 'clientCreatedAt', 40) &&
+        isValidOptStr(data, 'eventTime', 40) &&
+        isValidOptStr(data, 'serverSyncTime', 40) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
+    function isValidGroupMember(data) {
+      return data.keys().hasAll(['conversationId', 'userUid', 'displayName', 'role', 'groupRole', 'addedByUid', 'addedAt']) &&
+        data.keys().hasOnly(['conversationId', 'userUid', 'displayName', 'role', 'groupRole', 'addedByUid', 'addedAt']) &&
+        isValidId(data.conversationId) &&
+        isValidId(data.userUid) &&
+        isValidReqStr(data, 'displayName', 1, 160) &&
+        isValidReqStr(data, 'role', 1, 60) &&
+        data.groupRole in ['admin', 'moderator', 'member'] &&
+        isValidId(data.addedByUid) &&
+        isValidDateOrTs(data.addedAt);
+    }
+
+    function isValidClassBroadcast(data) {
+      return data.keys().hasAll(['conversationId', 'className', 'senderUid', 'senderName', 'text', 'wordCount', 'includeParentsCopy', 'recipientCount', 'createdAt']) &&
+        data.keys().hasOnly(['conversationId', 'className', 'section', 'senderUid', 'senderName', 'senderRole', 'text', 'wordCount', 'includeParentsCopy', 'recipientCount', 'recipientUids', 'createdAt']) &&
+        isValidId(data.conversationId) &&
+        isValidReqStr(data, 'className', 1, 40) &&
+        isValidOptStr(data, 'section', 40) &&
+        isValidId(data.senderUid) &&
+        isValidReqStr(data, 'senderName', 1, 160) &&
+        isValidOptStr(data, 'senderRole', 60) &&
+        isTextOnlySafe(data.text, 3000) &&
+        data.wordCount is number && data.wordCount >= 1 && data.wordCount <= 200 &&
+        data.includeParentsCopy is bool &&
+        data.recipientCount is number && data.recipientCount >= 0 && data.recipientCount <= 5000 &&
+        (!('recipientUids' in data) || (data.recipientUids is list && data.recipientUids.size() <= 500 && (data.recipientUids.size() == 0 || isValidId(data.recipientUids[0])))) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
+    function isValidSchoolAnnouncement(data) {
+      return data.keys().hasAll(['schoolNameBn', 'schoolNameEn', 'title', 'body', 'wordCount', 'audienceType', 'recipientCount', 'sendPush', 'showPopup', 'createdByUid', 'createdAt']) &&
+        data.keys().hasOnly([
+          'schoolNameBn', 'schoolNameEn', 'title', 'body', 'wordCount', 'audienceType',
+          'targetClass', 'targetSection', 'targetStudentIds', 'recipientUids',
+          'recipientCount', 'sendPush', 'showPopup', 'createdByUid', 'createdByRole', 'createdAt'
+        ]) &&
+        isValidReqStr(data, 'schoolNameBn', 1, 200) &&
+        isValidReqStr(data, 'schoolNameEn', 1, 200) &&
+        isTextOnlySafe(data.title, 200) &&
+        isTextOnlySafe(data.body, 3000) &&
+        data.wordCount is number && data.wordCount >= 1 && data.wordCount <= 200 &&
+        data.audienceType in ['all_students', 'all_parents', 'all_teachers', 'all_staff', 'specific_class', 'specific_section', 'selected_students', 'selected_parents'] &&
+        isValidOptStr(data, 'targetClass', 40) &&
+        isValidOptStr(data, 'targetSection', 40) &&
+        (!('targetStudentIds' in data) || (data.targetStudentIds is list && data.targetStudentIds.size() <= 500 && (data.targetStudentIds.size() == 0 || isValidId(data.targetStudentIds[0])))) &&
+        (!('recipientUids' in data) || (data.recipientUids is list && data.recipientUids.size() <= 500 && (data.recipientUids.size() == 0 || isValidId(data.recipientUids[0])))) &&
+        data.recipientCount is number && data.recipientCount >= 0 && data.recipientCount <= 10000 &&
+        data.sendPush is bool &&
+        data.showPopup is bool &&
+        isValidId(data.createdByUid) &&
+        isValidOptStr(data, 'createdByRole', 60) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
+    function isValidUserNotification(data) {
+      return data.keys().hasAll(['recipientUid', 'category', 'titleBn', 'titleEn', 'bodyBn', 'bodyEn', 'senderName', 'read', 'deliveryStatus', 'eventTime', 'serverSyncTime', 'createdAt']) &&
+        data.keys().hasOnly([
+          'recipientUid', 'studentId', 'category', 'messageTypeKey', 'titleBn', 'titleEn',
+          'bodyBn', 'bodyEn', 'senderName', 'senderRole', 'isOfficialSchoolMessage',
+          'showPopup', 'popupDismissed', 'read', 'readAt', 'deliveryStatus', 'pushStatus',
+          'errorReason', 'conversationId', 'relatedDocId', 'dedupeKey', 'eventTime', 'serverSyncTime', 'createdAt'
+        ]) &&
+        isValidId(data.recipientUid) &&
+        isValidOptStr(data, 'studentId', 128) &&
+        isValidReqStr(data, 'category', 1, 60) &&
+        isValidOptStr(data, 'messageTypeKey', 60) &&
+        isTextOnlySafe(data.titleBn, 240) &&
+        isTextOnlySafe(data.titleEn, 240) &&
+        isTextOnlySafe(data.bodyBn, 3000) &&
+        isTextOnlySafe(data.bodyEn, 3000) &&
+        isValidReqStr(data, 'senderName', 1, 200) &&
+        isValidOptStr(data, 'senderRole', 60) &&
+        (!('isOfficialSchoolMessage' in data) || data.isOfficialSchoolMessage is bool) &&
+        (!('showPopup' in data) || data.showPopup is bool) &&
+        (!('popupDismissed' in data) || data.popupDismissed is bool) &&
+        data.read is bool &&
+        isValidOptStr(data, 'readAt', 40) &&
+        data.deliveryStatus in ['Pending', 'Sent', 'Delivered', 'Failed'] &&
+        (!('pushStatus' in data) || data.pushStatus in ['None', 'Pending', 'Sent', 'Failed']) &&
+        isValidOptStr(data, 'errorReason', 300) &&
+        isValidOptStr(data, 'conversationId', 128) &&
+        isValidOptStr(data, 'relatedDocId', 128) &&
+        isValidOptStr(data, 'dedupeKey', 160) &&
+        isValidDateOrTs(data.eventTime) &&
+        isValidDateOrTs(data.serverSyncTime) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
+    function isValidNotificationPreference(data) {
+      return data.keys().hasAll(['uid', 'soundEnabled', 'selectedPreset', 'volume', 'muteAll', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'soundEnabled', 'selectedPreset', 'volume', 'muteAll', 'muteAllUntil', 'categorySoundEnabled', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.soundEnabled is bool &&
+        data.selectedPreset in ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'] &&
+        data.volume is number && data.volume >= 0 && data.volume <= 100 &&
+        data.muteAll is bool &&
+        isValidOptStr(data, 'muteAllUntil', 40) &&
+        (!('categorySoundEnabled' in data) || (data.categorySoundEnabled is map && data.categorySoundEnabled.size() <= 30)) &&
+        isValidDateOrTs(data.updatedAt);
+    }
+
+    function isValidBlockedUser(data) {
+      return data.keys().hasAll(['blockerUid', 'blockedUid', 'blockedName', 'blockedRole', 'createdAt']) &&
+        data.keys().hasOnly(['blockerUid', 'blockedUid', 'blockedName', 'blockedRole', 'reason', 'createdAt']) &&
+        isValidId(data.blockerUid) &&
+        isValidId(data.blockedUid) &&
+        data.blockerUid != data.blockedUid &&
+        isValidReqStr(data, 'blockedName', 1, 160) &&
+        isValidReqStr(data, 'blockedRole', 1, 60) &&
+        isValidOptStr(data, 'reason', 240) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
+    function isValidMessageMuteSetting(data) {
+      return data.keys().hasAll(['ownerUid', 'targetType', 'targetId', 'muted', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'targetType', 'targetId', 'targetLabel', 'muted', 'mutedUntil', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        data.targetType in ['conversation', 'user', 'category'] &&
+        isValidReqStr(data, 'targetId', 1, 128) &&
+        isValidOptStr(data, 'targetLabel', 160) &&
+        data.muted is bool &&
+        isValidOptStr(data, 'mutedUntil', 40) &&
+        isValidDateOrTs(data.updatedAt);
+    }
+
+    function isValidDeviceToken(data) {
+      return data.keys().hasAll(['uid', 'role', 'token', 'platform', 'active', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'role', 'token', 'platform', 'deviceLabel', 'active', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidReqStr(data, 'role', 1, 60) &&
+        isValidReqStr(data, 'token', 10, 1000) &&
+        data.platform in ['web', 'android', 'ios'] &&
+        isValidOptStr(data, 'deviceLabel', 120) &&
+        data.active is bool &&
+        isValidDateOrTs(data.updatedAt);
+    }
+
+    function isValidMessageDeliveryLog(data) {
+      return data.keys().hasAll(['messageTypeKey', 'category', 'channel', 'recipientName', 'bodyPreview', 'status', 'eventTime', 'serverSyncTime', 'retryCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'messageTypeKey', 'category', 'channel', 'recipientUid', 'recipientName', 'studentId',
+          'title', 'bodyPreview', 'status', 'errorMessage', 'dedupeKey',
+          'eventTime', 'serverSyncTime', 'retryCount', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidReqStr(data, 'messageTypeKey', 1, 60) &&
+        isValidReqStr(data, 'category', 1, 60) &&
+        data.channel in ['in_app', 'web_push', 'fcm_v1', 'whatsapp', 'fb_messenger'] &&
+        isValidOptStr(data, 'recipientUid', 128) &&
+        isValidReqStr(data, 'recipientName', 1, 160) &&
+        isValidOptStr(data, 'studentId', 128) &&
+        isValidOptStr(data, 'title', 200) &&
+        isValidReqStr(data, 'bodyPreview', 1, 400) &&
+        data.status in ['Pending', 'Sent', 'Delivered', 'Failed'] &&
+        isValidOptStr(data, 'errorMessage', 400) &&
+        isValidOptStr(data, 'dedupeKey', 160) &&
+        isValidDateOrTs(data.eventTime) &&
+        isValidDateOrTs(data.serverSyncTime) &&
+        data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 50 &&
+        isValidOptStr(data, 'createdByUid', 128) &&
+        isValidDateOrTs(data.createdAt) &&
+        isValidDateOrTs(data.updatedAt);
+    }
+
     // 2. Users (Role & Profile Registry)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isHeadTeacherOrAdmin() || (isSignedIn() && request.auth.uid == userId));
@@ -1507,6 +1736,196 @@ service cloud.firestore {
       allow list: if isStaff();
       allow create, update: if isStaff() && isValidId(queueId) && isValidMessengerQueueEntry(incoming());
       allow delete: if isAdmin() && isValidId(queueId);
+    }
+
+    // 24. Central Messenger Conversations (Direct / Group / Class Broadcast)
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && (
+        isAdmin() || request.auth.uid in existing().participantUids
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() || request.auth.uid in resource.data.participantUids
+      );
+      allow create: if isSignedIn() && isValidId(conversationId) && isValidMessengerConversation(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        request.auth.uid in incoming().participantUids;
+      allow update: if isValidId(conversationId) && isSignedIn() && isValidMessengerConversation(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().type == existing().type &&
+        (
+          isAdmin() ||
+          (
+            request.auth.uid in existing().participantUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageAt', 'lastSenderUid', 'lastSenderName', 'unreadByUid', 'updatedAt'])
+          ) ||
+          (
+            'adminUids' in existing() &&
+            request.auth.uid in existing().adminUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'participantUids', 'participantNames', 'participantRoles', 'adminUids', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(conversationId);
+    }
+
+    // 25. Central Messenger Text-Only Messages (<=200 words, no HTML/script, participant gated)
+    match /messenger_messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (
+        isAdmin() ||
+        existing().senderUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids
+        )
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.senderUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data.participantUids
+        )
+      );
+      allow create: if isSignedIn() && isValidId(messageId) && isValidMessengerMessage(incoming()) &&
+        incoming().senderUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.participantUids;
+      allow update: if isSignedIn() && isValidId(messageId) && isValidMessengerMessage(incoming()) &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().text == existing().text &&
+        incoming().conversationId == existing().conversationId &&
+        exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['readByUids', 'read']);
+      allow delete: if isAdmin() && isValidId(messageId);
+    }
+
+    // 26. Group Chat Members
+    match /group_members/{memberId} {
+      allow get: if isValidId(memberId) && isSignedIn() && (
+        isAdmin() ||
+        existing().userUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids
+        )
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.userUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data.participantUids
+        )
+      );
+      allow create, update: if isSignedIn() && isValidId(memberId) && isValidGroupMember(incoming()) && (
+        isAdmin() ||
+        isTeacherOrAbove()
+      );
+      allow delete: if isSignedIn() && isValidId(memberId) && (
+        isAdmin() || isTeacherOrAbove() || existing().userUid == request.auth.uid
+      );
+    }
+
+    // 27. Teacher Class Broadcasts
+    match /class_broadcasts/{broadcastId} {
+      allow get: if isValidId(broadcastId) && isSignedIn() && (
+        isAdmin() ||
+        existing().senderUid == request.auth.uid ||
+        ('recipientUids' in existing() && request.auth.uid in existing().recipientUids)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.senderUid == request.auth.uid ||
+        ('recipientUids' in resource.data && request.auth.uid in resource.data.recipientUids)
+      );
+      allow create: if isTeacherOrAbove() && isValidId(broadcastId) && isValidClassBroadcast(incoming()) &&
+        incoming().senderUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(broadcastId);
+    }
+
+    // 28. Official School Announcements
+    match /school_announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && isSignedIn() && (
+        isAdmin() ||
+        ('recipientUids' in existing() && request.auth.uid in existing().recipientUids)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        ('recipientUids' in resource.data && request.auth.uid in resource.data.recipientUids)
+      );
+      allow create: if isAdmin() && isValidId(announcementId) && isValidSchoolAnnouncement(incoming()) &&
+        incoming().createdByUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // 29. User Notifications Inbox (Strictly scoped to recipientUid)
+    match /user_notifications/{notifId} {
+      allow get: if isValidId(notifId) && isSignedIn() && (
+        isAdmin() || existing().recipientUid == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() || resource.data.recipientUid == request.auth.uid
+      );
+      allow create: if isStaff() && isValidId(notifId) && isValidUserNotification(incoming());
+      allow update: if isSignedIn() && isValidId(notifId) && isValidUserNotification(incoming()) &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().bodyBn == existing().bodyBn &&
+        incoming().bodyEn == existing().bodyEn &&
+        (
+          isAdmin() ||
+          (
+            existing().recipientUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'popupDismissed'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(notifId);
+    }
+
+    // 30. Notification Sound & Mute Preferences (Owner only)
+    match /notification_preferences/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create, update: if isSignedIn() && isValidId(uid) && request.auth.uid == uid &&
+        isValidNotificationPreference(incoming()) && incoming().uid == uid;
+      allow delete: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+    }
+
+    // 31. Blocked Users (Owner only)
+    match /blocked_users/{blockId} {
+      allow get: if isValidId(blockId) && isSignedIn() && existing().blockerUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.blockerUid == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(blockId) && isValidBlockedUser(incoming()) &&
+        incoming().blockerUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(blockId) && existing().blockerUid == request.auth.uid;
+    }
+
+    // 32. Per-Conversation / Per-User Mute Settings (Owner only)
+    match /message_mute_settings/{muteId} {
+      allow get: if isValidId(muteId) && isSignedIn() && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create, update: if isSignedIn() && isValidId(muteId) && isValidMessageMuteSetting(incoming()) &&
+        incoming().ownerUid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidId(muteId) && existing().ownerUid == request.auth.uid;
+    }
+
+    // 33. Multi-Device Push Tokens
+    match /device_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isSignedIn() && (isAdmin() || existing().uid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create, update: if isSignedIn() && isValidId(tokenId) && isValidDeviceToken(incoming()) &&
+        incoming().uid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidId(tokenId) && (isAdmin() || existing().uid == request.auth.uid);
+    }
+
+    // 34. Message Delivery Logs & Retry Tracking
+    match /message_delivery_logs/{logId} {
+      allow get: if isValidId(logId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isStaff() && isValidId(logId) && isValidMessageDeliveryLog(incoming());
+      allow delete: if isAdmin() && isValidId(logId);
     }
   }
 }

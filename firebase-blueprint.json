@@ -84,6 +84,7 @@
         "staffAlertPhones": { "type": "string", "maxLength": 300 },
         "whatsappTemplates": { "type": "object" },
         "whatsappTemplatesDisabled": { "type": "object" },
+        "notificationPolicy": { "type": "object" },
         "classSubjects": { "type": "object" },
         "rolePermissions": { "type": "object" },
         "userPermissionOverrides": { "type": "object" },
@@ -652,6 +653,230 @@
         "receivedAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["psid", "status", "receivedAt"]
+    },
+    "MessengerConversation": {
+      "title": "MessengerConversation",
+      "description": "Direct, group, or class broadcast conversation metadata for Central Messenger.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "participantUids": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "participantRoles": { "type": "object" },
+        "adminUids": { "type": "array" },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "includeParentsCopy": { "type": "boolean" },
+        "lastMessageText": { "type": "string", "maxLength": 300 },
+        "lastMessageAt": { "type": "string", "maxLength": 40 },
+        "lastSenderUid": { "type": "string", "maxLength": 128 },
+        "lastSenderName": { "type": "string", "maxLength": 160 },
+        "unreadByUid": { "type": "object" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["type", "title", "participantUids", "createdBy", "createdAt", "updatedAt"]
+    },
+    "MessengerMessage": {
+      "title": "MessengerMessage",
+      "description": "Text-only, <=200-word message item belonging to a conversation.",
+      "type": "object",
+      "properties": {
+        "clientMessageId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "conversationType": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 160 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "text": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "category": { "type": "string", "maxLength": 40 },
+        "readByUids": { "type": "array" },
+        "read": { "type": "boolean" },
+        "clientCreatedAt": { "type": "string", "maxLength": 40 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "conversationType", "senderUid", "senderName", "senderRole", "text", "wordCount", "createdAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Group chat membership and admin/moderator role entry.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "maxLength": 60 },
+        "groupRole": { "type": "string", "enum": ["admin", "moderator", "member"] },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "userUid", "displayName", "role", "groupRole", "addedByUid", "addedAt"]
+    },
+    "ClassBroadcast": {
+      "title": "ClassBroadcast",
+      "description": "Teacher class broadcast history with optional guardian copy.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 160 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "text": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "includeParentsCopy": { "type": "boolean" },
+        "recipientCount": { "type": "number" },
+        "recipientUids": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "className", "senderUid", "senderName", "text", "wordCount", "includeParentsCopy", "recipientCount", "createdAt"]
+    },
+    "SchoolAnnouncement": {
+      "title": "SchoolAnnouncement",
+      "description": "Official School Admin announcement sent with authentic school identity.",
+      "type": "object",
+      "properties": {
+        "schoolNameBn": { "type": "string", "maxLength": 200 },
+        "schoolNameEn": { "type": "string", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 200 },
+        "body": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "audienceType": { "type": "string", "enum": ["all_students", "all_parents", "all_teachers", "all_staff", "specific_class", "specific_section", "selected_students", "selected_parents"] },
+        "targetClass": { "type": "string", "maxLength": 40 },
+        "targetSection": { "type": "string", "maxLength": 40 },
+        "targetStudentIds": { "type": "array" },
+        "recipientUids": { "type": "array" },
+        "recipientCount": { "type": "number" },
+        "sendPush": { "type": "boolean" },
+        "showPopup": { "type": "boolean" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["schoolNameBn", "schoolNameEn", "title", "body", "wordCount", "audienceType", "recipientCount", "sendPush", "showPopup", "createdByUid", "createdAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Per-user inbox item for gate, attendance, absence, evaluation, homework, fees, results, notice, and official messages.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 60 },
+        "messageTypeKey": { "type": "string", "maxLength": 60 },
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "bodyBn": { "type": "string", "maxLength": 3000 },
+        "bodyEn": { "type": "string", "maxLength": 3000 },
+        "senderName": { "type": "string", "maxLength": 200 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "isOfficialSchoolMessage": { "type": "boolean" },
+        "showPopup": { "type": "boolean" },
+        "popupDismissed": { "type": "boolean" },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 40 },
+        "deliveryStatus": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "pushStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "errorReason": { "type": "string", "maxLength": 300 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "relatedDocId": { "type": "string", "maxLength": 128 },
+        "dedupeKey": { "type": "string", "maxLength": 160 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["recipientUid", "category", "titleBn", "titleEn", "bodyBn", "bodyEn", "senderName", "read", "deliveryStatus", "eventTime", "serverSyncTime", "createdAt"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "User sound, tone, volume, category mute, and mute-all preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "soundEnabled": { "type": "boolean" },
+        "selectedPreset": { "type": "string", "enum": ["default_chime", "soft_ping", "school_bell", "gentle_drop", "urgent_alert"] },
+        "volume": { "type": "number" },
+        "muteAll": { "type": "boolean" },
+        "muteAllUntil": { "type": "string", "maxLength": 40 },
+        "categorySoundEnabled": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "soundEnabled", "selectedPreset", "volume", "muteAll", "updatedAt"]
+    },
+    "BlockedUser": {
+      "title": "BlockedUser",
+      "description": "Personal messaging block list entry owned by blockerUid.",
+      "type": "object",
+      "properties": {
+        "blockerUid": { "type": "string", "maxLength": 128 },
+        "blockedUid": { "type": "string", "maxLength": 128 },
+        "blockedName": { "type": "string", "maxLength": 160 },
+        "blockedRole": { "type": "string", "maxLength": 60 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["blockerUid", "blockedUid", "blockedName", "blockedRole", "createdAt"]
+    },
+    "MessageMuteSetting": {
+      "title": "MessageMuteSetting",
+      "description": "Per-conversation, per-user, or temporary mute configuration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["conversation", "user", "category"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 160 },
+        "muted": { "type": "boolean" },
+        "mutedUntil": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerUid", "targetType", "targetId", "muted", "updatedAt"]
+    },
+    "DeviceToken": {
+      "title": "DeviceToken",
+      "description": "Multi-device FCM/Web Push token registration mapped to user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 60 },
+        "token": { "type": "string", "maxLength": 1000 },
+        "platform": { "type": "string", "enum": ["web", "android", "ios"] },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "role", "token", "platform", "active", "updatedAt"]
+    },
+    "MessageDeliveryLog": {
+      "title": "MessageDeliveryLog",
+      "description": "Delivery telemetry log with status and retry tracking.",
+      "type": "object",
+      "properties": {
+        "messageTypeKey": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "maxLength": 60 },
+        "channel": { "type": "string", "enum": ["in_app", "web_push", "fcm_v1", "whatsapp", "fb_messenger"] },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 160 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "bodyPreview": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "dedupeKey": { "type": "string", "maxLength": 160 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "retryCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["messageTypeKey", "category", "channel", "recipientName", "bodyPreview", "status", "eventTime", "serverSyncTime", "retryCount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -758,6 +983,50 @@
     "/messenger_queue/{queueId}": {
       "schema": { "$ref": "#/entities/MessengerQueueEntry" },
       "description": "Idempotent webhook message deduplication and Messenger queue state."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/MessengerConversation" },
+      "description": "Direct, group, and class broadcast conversation metadata."
+    },
+    "/messenger_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MessengerMessage" },
+      "description": "Text-only, <=200-word conversation messages."
+    },
+    "/group_members/{memberId}": {
+      "schema": { "$ref": "#/entities/GroupMember" },
+      "description": "Group chat members and moderator permissions."
+    },
+    "/class_broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/ClassBroadcast" },
+      "description": "Teacher class broadcast messages."
+    },
+    "/school_announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/SchoolAnnouncement" },
+      "description": "Official School Admin announcements."
+    },
+    "/user_notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "User inbox notifications across all school event categories."
+    },
+    "/notification_preferences/{uid}": {
+      "schema": { "$ref": "#/entities/NotificationPreference" },
+      "description": "User sound, preset, volume, and mute preferences."
+    },
+    "/blocked_users/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockedUser" },
+      "description": "Personal user blocking policy records."
+    },
+    "/message_mute_settings/{muteId}": {
+      "schema": { "$ref": "#/entities/MessageMuteSetting" },
+      "description": "Conversation and user mute records."
+    },
+    "/device_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/DeviceToken" },
+      "description": "Multi-device FCM/Web Push tokens."
+    },
+    "/message_delivery_logs/{logId}": {
+      "schema": { "$ref": "#/entities/MessageDeliveryLog" },
+      "description": "Delivery status and retry logs for automated and manual dispatches."
     }
   }
 }

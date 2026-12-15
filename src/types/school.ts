@@ -50,6 +50,7 @@ export interface UserAccount {
   linkedStudentId?: string;
   linkedStudentIds?: string[];
   linkedTeacherId?: string;
+  assignedClasses?: string[];
   photoUrl?: string;
   messengerId?: string;
   pushTokens?: string[];
@@ -106,6 +107,7 @@ export interface SchoolSettings {
   staffAlertPhones?: string;
   whatsappTemplates?: WhatsAppTemplates;
   whatsappTemplatesDisabled?: Partial<Record<keyof WhatsAppTemplates, boolean>>;
+  notificationPolicy?: SchoolNotificationPolicy;
   classSubjects?: Record<string, string[]>;
   rolePermissions?: Partial<Record<UserRole, string[]>>;
   userPermissionOverrides?: Record<string, UserPermissionOverride>;
@@ -594,3 +596,313 @@ export interface SchoolSummary {
   updatedBy?: string;
   updatedAt?: unknown;
 }
+
+export type MessageTypePolicyKey =
+  | 'gate_in'
+  | 'gate_out'
+  | 'staff_scan'
+  | 'class_absence_guardian'
+  | 'class_absence_head'
+  | 'homework_incomplete'
+  | 'exam_result'
+  | 'fee_update'
+  | 'notice_alert'
+  | 'official_announcement'
+  | 'class_broadcast'
+  | 'direct_message';
+
+export interface MessageTypeAdminConfig {
+  enabled: boolean;
+  pushEnabled: boolean;
+  showPopup?: boolean;
+  templateBn: string;
+  templateEn: string;
+  recipientRoles: string[];
+  triggerMode?: 'auto' | 'manual' | 'disabled';
+  notifyAdminOnTrigger?: boolean;
+}
+
+export interface SchoolNotificationPolicy {
+  allowStudentToStudent?: boolean;
+  allowStudentToTeacher?: boolean;
+  allowParentToTeacher?: boolean;
+  allowTeacherClassBroadcastParentCopy?: boolean;
+  allowStaffGroupChat?: boolean;
+  gateNotifyAdmin?: boolean;
+  messageTypes?: Partial<Record<MessageTypePolicyKey, MessageTypeAdminConfig>>;
+}
+
+export type MessengerSoundPreset =
+  | 'default_chime'
+  | 'soft_ping'
+  | 'school_bell'
+  | 'gentle_drop'
+  | 'urgent_alert';
+
+export type MessengerCategory =
+  | 'all'
+  | 'unread'
+  | 'read'
+  | 'personal'
+  | 'group'
+  | 'class_broadcast'
+  | 'official_announcement'
+  | 'system'
+  | 'gate_in'
+  | 'gate_out'
+  | 'attendance'
+  | 'class_absence'
+  | 'school_absence'
+  | 'daily_evaluation'
+  | 'homework'
+  | 'notice'
+  | 'fees'
+  | 'results'
+  | 'failed';
+
+export interface MessengerConversation {
+  id: string;
+  type: 'direct' | 'group' | 'class_broadcast';
+  title: string;
+  participantUids: string[];
+  participantNames?: Record<string, string>;
+  participantRoles?: Record<string, string>;
+  adminUids?: string[];
+  className?: string;
+  section?: string;
+  includeParentsCopy?: boolean;
+  lastMessageText: string;
+  lastMessageAt: string;
+  lastSenderUid?: string;
+  lastSenderName?: string;
+  unreadByUid?: Record<string, number>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessengerMessageItem {
+  id: string;
+  clientMessageId?: string;
+  conversationId: string;
+  conversationType: 'direct' | 'group' | 'class_broadcast';
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  text: string;
+  wordCount: number;
+  category?: string;
+  readByUids?: string[];
+  read?: boolean;
+  clientCreatedAt?: string;
+  eventTime?: string;
+  serverSyncTime?: string;
+  pendingOffline?: boolean;
+  deliveryFailed?: boolean;
+  createdAt: string;
+}
+
+export interface GroupMemberRecord {
+  id: string;
+  conversationId?: string;
+  groupId?: string;
+  uid?: string;
+  userUid?: string;
+  displayName: string;
+  role: string;
+  groupRole?: 'admin' | 'moderator' | 'member';
+  addedByUid?: string;
+  addedBy?: string;
+  addedAt?: string;
+  joinedAt?: string;
+}
+
+export interface ClassBroadcastRecord {
+  id: string;
+  conversationId: string;
+  className: string;
+  section?: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  text: string;
+  wordCount: number;
+  includeParentsCopy: boolean;
+  recipientCount: number;
+  recipientUids?: string[];
+  createdAt: string;
+}
+
+export type OfficialAnnouncementAudience =
+  | 'all_students'
+  | 'all_parents'
+  | 'all_teachers'
+  | 'all_staff'
+  | 'specific_class'
+  | 'specific_section'
+  | 'selected_students'
+  | 'selected_parents';
+
+export interface SchoolAnnouncement {
+  id: string;
+  schoolNameBn: string;
+  schoolNameEn: string;
+  title: string;
+  body: string;
+  wordCount: number;
+  audienceType: OfficialAnnouncementAudience;
+  targetClass?: string;
+  targetSection?: string;
+  targetStudentIds?: string[];
+  recipientUids?: string[];
+  recipientCount: number;
+  sendPush: boolean;
+  showPopup: boolean;
+  createdByUid: string;
+  createdByRole: string;
+  createdAt: string;
+}
+
+export interface UserNotificationItem {
+  id: string;
+  recipientUid: string;
+  studentId?: string;
+  category: string;
+  messageTypeKey?: MessageTypePolicyKey;
+  titleBn: string;
+  titleEn: string;
+  bodyBn: string;
+  bodyEn: string;
+  senderName: string;
+  senderRole?: string;
+  isOfficialSchoolMessage?: boolean;
+  showPopup?: boolean;
+  popupDismissed?: boolean;
+  read: boolean;
+  readAt?: string;
+  deliveryStatus: 'Pending' | 'Sent' | 'Delivered' | 'Failed';
+  pushStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
+  errorReason?: string;
+  conversationId?: string;
+  relatedDocId?: string;
+  dedupeKey?: string;
+  eventTime: string;
+  serverSyncTime: string;
+  createdAt: string;
+}
+
+export interface NotificationPreferenceDoc {
+  uid: string;
+  soundEnabled: boolean;
+  selectedPreset?: MessengerSoundPreset;
+  soundPreset?: MessengerSoundPreset;
+  volume: number;
+  muteAll: boolean;
+  muteAllUntil?: string;
+  mutedCategories?: string[];
+  categorySoundEnabled?: Record<string, boolean>;
+  updatedAt?: string;
+}
+
+export interface BlockedUserRecord {
+  id: string;
+  blockerUid: string;
+  blockedUid: string;
+  blockedName: string;
+  blockedRole: string;
+  active?: boolean;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface MessageMuteSetting {
+  id: string;
+  ownerUid: string;
+  targetType: 'conversation' | 'user' | 'category';
+  targetId: string;
+  targetLabel?: string;
+  muted?: boolean;
+  soundEnabled?: boolean;
+  mutePush?: boolean;
+  mutedUntil?: string;
+  updatedAt: string;
+}
+
+export interface DeviceTokenRecord {
+  id: string;
+  uid: string;
+  role: string;
+  token: string;
+  platform: 'web' | 'android' | 'ios';
+  deviceLabel?: string;
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface MessageDeliveryLog {
+  id: string;
+  messageTypeKey?: string;
+  messageType?: string;
+  category: string;
+  channel: 'in_app' | 'web_push' | 'fcm_v1' | 'whatsapp' | 'fb_messenger' | 'in_app_push';
+  recipientUid?: string;
+  recipientName: string;
+  studentId?: string;
+  title?: string;
+  bodyPreview: string;
+  status: 'Pending' | 'Sent' | 'Delivered' | 'Failed' | 'Skipped';
+  errorMessage?: string;
+  errorReason?: string;
+  dedupeKey?: string;
+  eventTime: string;
+  serverSyncTime: string;
+  retryCount?: number;
+  createdByUid?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type AnnouncementAudienceType = OfficialAnnouncementAudience;
+export type MessageDeliveryLogDoc = MessageDeliveryLog;
+
+export interface MessengerDirectoryUser {
+  uid: string;
+  recordId: string;
+  nameBn: string;
+  nameEn: string;
+  role: UserRole | string;
+  designation?: string;
+  className?: string;
+  section?: string;
+  roll?: string;
+  studentCode?: string;
+  studentId?: string;
+  assignedClasses?: string[];
+}
+
+export interface CentralMessengerBootstrapResponse {
+  ok: boolean;
+  actor: {
+    uid: string;
+    role: UserRole | string;
+    displayName: string;
+    recordId: string;
+    assignedClasses?: string[];
+  };
+  schoolPolicy: SchoolNotificationPolicy;
+  conversations: MessengerConversation[];
+  messages: MessengerMessageItem[];
+  groupMembers: GroupMemberRecord[];
+  classBroadcasts: ClassBroadcastRecord[];
+  schoolAnnouncements: SchoolAnnouncement[];
+  userNotifications: UserNotificationItem[];
+  notificationPreference: NotificationPreferenceDoc;
+  blockedUsers: BlockedUserRecord[];
+  muteSettings: MessageMuteSetting[];
+  deliveryLogs: MessageDeliveryLog[];
+  directory: MessengerDirectoryUser[];
+  unreadCount: number;
+  categoryUnreadCounts: Record<string, number>;
+  syncedAt: string;
+}
+

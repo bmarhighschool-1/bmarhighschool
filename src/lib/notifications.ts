@@ -1,10 +1,12 @@
-import { arrayUnion, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getMessaging, getToken } from 'firebase/messaging';
 import { auth, db } from './firebase';
 import { getCategoryLabel } from './permissions';
 import type {
   Language,
+  MessageTypePolicyKey,
+  MessengerCategory,
   NotificationQueueItem,
   SchoolMessage,
   SchoolSettings,
@@ -306,6 +308,7 @@ export async function registerPushForActiveUser({
 
   if (bearerToken) {
     try {
+      localStorage.setItem('provati_last_push_tokens', JSON.stringify(collectedTokens));
       await fetch('/api/portal/push-token', {
         method: 'POST',
         headers: {
@@ -314,12 +317,19 @@ export async function registerPushForActiveUser({
         },
         body: JSON.stringify({
           tokens: collectedTokens,
+          platform: 'web',
           studentId: studentId || user.linkedStudentId || user.linkedStudentIds?.[0] || undefined,
           teacherId: teacherId || user.linkedTeacherId || undefined,
         }),
       });
     } catch {
       // Non-fatal
+    }
+  } else {
+    try {
+      localStorage.setItem('provati_last_push_tokens', JSON.stringify(collectedTokens));
+    } catch {
+      // ignore storage quota
     }
   }
 
@@ -360,6 +370,75 @@ export async function registerPushForActiveUser({
   return { ok: true, permission, tokensCount: collectedTokens.length };
 }
 
+export async function unregisterPushTokenOnLogout(options: {
+  portalToken?: string | null;
+  user?: Pick<UserAccount, 'uid' | 'linkedStudentId' | 'linkedStudentIds' | 'linkedTeacherId'> | null;
+}): Promise<void> {
+  let storedTokens: string[] = [];
+  try {
+    const raw = localStorage.getItem('provati_last_push_tokens');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) storedTokens = parsed.map((t) => String(t || '')).filter(Boolean);
+    }
+    localStorage.removeItem('provati_last_push_tokens');
+  } catch {
+    storedTokens = [];
+  }
+
+  if (storedTokens.length === 0) return;
+  const bearer = await getActiveBearerToken(options.portalToken);
+  if (bearer) {
+    try {
+      await fetch('/api/portal/push-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearer}`,
+        },
+        body: JSON.stringify({
+          action: 'remove',
+          tokens: storedTokens,
+        }),
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  if (!options.portalToken && auth?.currentUser && db) {
+    try {
+      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+        pushTokens: arrayRemove(...storedTokens),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // ignore
+    }
+    const stuId = options.user?.linkedStudentId || options.user?.linkedStudentIds?.[0];
+    if (stuId) {
+      try {
+        await updateDoc(doc(db, 'students', stuId), {
+          pushTokens: arrayRemove(...storedTokens),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore
+      }
+    }
+    if (options.user?.linkedTeacherId) {
+      try {
+        await updateDoc(doc(db, 'teachers', options.user.linkedTeacherId), {
+          pushTokens: arrayRemove(...storedTokens),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export interface MultiChannelDispatchParams {
   settings: SchoolSettings;
   portalToken?: string | null;
@@ -383,6 +462,13 @@ export interface MultiChannelDispatchParams {
   sentByName?: string;
   sentByRole?: string;
   tag?: string;
+  skipCentralAlert?: boolean;
+  centralMessageType?: MessageTypePolicyKey;
+  centralCategory?: MessengerCategory;
+  eventId?: string;
+  eventTime?: string;
+  titleEn?: string;
+  messageEn?: string;
 }
 
 export type DeliveryChannelStatus = 'None' | 'Pending' | 'Sent' | 'Failed';
@@ -444,6 +530,34 @@ export async function dispatchMultiChannelNotification(
   error?: string;
 }> {
   const { settings, portalToken, ...rest } = params;
+
+  if (!params.skipCentralAlert) {
+    const inferred = inferCentralMetaFromMultiChannel(params);
+    const msgTypeCfg = settings.notificationPolicy?.messageTypes?.[inferred.messageType];
+    if (msgTypeCfg?.enabled !== false) {
+      void triggerCentralNotificationAlert({
+        portalToken,
+        messageType: inferred.messageType,
+        category: inferred.category,
+        studentId: params.studentId,
+        targetUid: undefined,
+        targetRole: params.targetType === 'head_teacher' ? 'head_teacher' : undefined,
+        recipientName: params.recipientName,
+        titleBn: params.titleBn || inferred.defaultTitleBn,
+        titleEn: params.titleEn || inferred.defaultTitleEn,
+        messageBn: params.messageBn,
+        messageEn: params.messageEn || params.messageBn,
+        eventId: params.eventId,
+        eventTime: params.eventTime || new Date().toISOString(),
+        showPopup: msgTypeCfg?.showPopup,
+        pushEnabled:
+          msgTypeCfg?.pushEnabled !== undefined
+            ? msgTypeCfg.pushEnabled
+            : settings.pushEnabled !== false,
+      });
+    }
+  }
+
   const anyEnabled = Boolean(
     settings.whatsappEnabled || settings.messengerEnabled || settings.pushEnabled
   );
@@ -869,5 +983,112 @@ export async function linkGuardianMessengerMapping(params: {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
   }
 }
+export async function triggerCentralNotificationAlert(params: {
+  portalToken?: string | null;
+  messageType: string;
+  category: string;
+  studentId?: string;
+  targetUid?: string;
+  targetRole?: string;
+  recipientName?: string;
+  titleBn: string;
+  titleEn?: string;
+  messageBn: string;
+  messageEn?: string;
+  eventId?: string;
+  eventTime?: string;
+  showPopup?: boolean;
+  pushEnabled?: boolean;
+}): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  const bearer = await getActiveBearerToken(params.portalToken);
+  if (!bearer) return { ok: false, error: 'Not authenticated' };
+  try {
+    const resp = await fetch('/api/central-messenger/trigger-alert', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearer}`,
+      },
+      body: JSON.stringify(params),
+    });
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { error?: string };
+      return { ok: false, error: err.error || `HTTP ${resp.status}` };
+    }
+    return (await resp.json()) as { ok: boolean; skipped?: boolean };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+  }
+}
 
-
+function inferCentralMetaFromMultiChannel(params: MultiChannelDispatchParams): {
+  messageType: MessageTypePolicyKey;
+  category: MessengerCategory;
+  defaultTitleBn: string;
+  defaultTitleEn: string;
+} {
+  if (params.centralMessageType && params.centralCategory) {
+    return {
+      messageType: params.centralMessageType,
+      category: params.centralCategory,
+      defaultTitleBn: params.titleBn || 'স্কুল এলার্ট',
+      defaultTitleEn: params.titleEn || 'School Alert',
+    };
+  }
+  const mod = (params.moduleType || '').toLowerCase();
+  const title = (params.titleBn || '').toLowerCase();
+  if (mod.includes('fee') || title.includes('ফি') || title.includes('বেতন')) {
+    return {
+      messageType: 'fee_update',
+      category: 'fees',
+      defaultTitleBn: 'ফি ও পেমেন্ট আপডেট',
+      defaultTitleEn: 'Fee & Payment Update',
+    };
+  }
+  if (mod.includes('exam') || mod.includes('result') || title.includes('ফলাফল')) {
+    return {
+      messageType: 'exam_result',
+      category: 'results',
+      defaultTitleBn: 'পরীক্ষার ফলাফল প্রকাশ',
+      defaultTitleEn: 'Examination Result Published',
+    };
+  }
+  if (title.includes('প্রধান শিক্ষক') || params.targetType === 'head_teacher') {
+    return {
+      messageType: 'class_absence_head',
+      category: 'school_absence',
+      defaultTitleBn: 'স্কুল/ক্লাস অনুপস্থিতি এলার্ট',
+      defaultTitleEn: 'School/Class Absence Alert',
+    };
+  }
+  if (title.includes('অনুপস্থিত')) {
+    return {
+      messageType: 'class_absence_guardian',
+      category: 'class_absence',
+      defaultTitleBn: 'ক্লাস অনুপস্থিতি এলার্ট',
+      defaultTitleEn: 'Class Absence Alert',
+    };
+  }
+  if (title.includes('বাড়ির কাজ') || title.includes('মূল্যায়ন')) {
+    return {
+      messageType: 'homework_incomplete',
+      category: 'homework',
+      defaultTitleBn: 'দৈনিক মূল্যায়ন ও বাড়ির কাজ',
+      defaultTitleEn: 'Daily Evaluation & Homework',
+    };
+  }
+  if (params.targetType === 'broadcast' || title.includes('নোটিশ')) {
+    return {
+      messageType: 'notice_alert',
+      category: 'notice',
+      defaultTitleBn: 'নতুন নোটিশ',
+      defaultTitleEn: 'New Notice',
+    };
+  }
+  return {
+    messageType: 'direct_message',
+    category: 'personal',
+    defaultTitleBn: 'স্কুল বার্তা',
+    defaultTitleEn: 'School Message',
+  };
+}

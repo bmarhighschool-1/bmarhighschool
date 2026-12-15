@@ -5,6 +5,7 @@ import {
   jsonResponse,
   readEnv,
   resolveFirestoreAuth,
+  sendFcmV1Message,
   sendMessengerGraphMessage,
   verifyFirebaseCaller,
 } from '../../_lib/messengerCore.js';
@@ -158,7 +159,7 @@ async function encryptWebPushPayload(subscriptionJson, plaintext, vapidPublicKey
   return { endpoint, body };
 }
 
-async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/' }) {
+async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/', data = {} }) {
   const tokens = Array.from(new Set((tokensRaw || []).map((t) => String(t || '').trim()).filter(Boolean)));
   if (tokens.length === 0) return 'None';
 
@@ -173,7 +174,7 @@ async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/' 
   let sentAny = false;
   let hadFailure = false;
 
-  for (const entry of tokens.slice(0, 15)) {
+  for (const entry of tokens.slice(0, 25)) {
     if (entry.startsWith('{')) {
       if (!vapidPublicKey || !vapidPrivateKey) {
         hadFailure = true;
@@ -191,6 +192,7 @@ async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/' 
               body: safeBody,
               url,
               tag: 'school-alert',
+              data: { url, ...data },
             }),
             vapidPublicKey
           );
@@ -214,23 +216,35 @@ async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/' 
       } catch {
         hadFailure = true;
       }
-    } else if (info.fcmServerKey) {
-      try {
-        const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
-          method: 'POST',
-          headers: {
-            Authorization: `key=${info.fcmServerKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            to: entry,
-            notification: { title: safeTitle, body: safeBody },
-            data: { title: safeTitle, body: safeBody, url },
-          }),
-        });
-        if (fcmResp.ok) sentAny = true;
-        else hadFailure = true;
-      } catch {
+    } else {
+      const v1 = await sendFcmV1Message(env, entry, {
+        title: safeTitle,
+        bodyText: safeBody,
+        url,
+        data,
+      });
+      if (v1.ok) {
+        sentAny = true;
+      } else if (v1.skipped && info.fcmServerKey) {
+        try {
+          const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
+            method: 'POST',
+            headers: {
+              Authorization: `key=${info.fcmServerKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              to: entry,
+              notification: { title: safeTitle, body: safeBody },
+              data: { title: safeTitle, body: safeBody, url, ...data },
+            }),
+          });
+          if (fcmResp.ok) sentAny = true;
+          else hadFailure = true;
+        } catch {
+          hadFailure = true;
+        }
+      } else if (!v1.skipped) {
         hadFailure = true;
       }
     }

@@ -22,10 +22,12 @@ import {
   deleteUserWithSync,
   fsGetDoc,
   fsPatchDoc,
+  fsSetDoc,
   linkUserProfileWithSync,
   maskFirebaseApiKey,
   probeFirebaseWebApiKey,
   resolveFirestoreAuth,
+  sendFcmV1Message,
   setUserPermissionsWithSync,
   setUserRoleWithSync,
   summarizeFirebaseHistory,
@@ -35,6 +37,12 @@ import {
   validateFirebaseConfigInput,
   verifySuperAdminPassword,
 } from './functions/_lib/messengerCore.js';
+import {
+  pruneNodeTokensFromSnap,
+  recordGateScanNotificationsNode,
+  registerCentralMessengerRoutes,
+  validateNodeTextOnlyPayload,
+} from './serverMessengerRoutes.ts';
 
 dotenv.config();
 
@@ -933,6 +941,17 @@ interface PortalSnapshot {
   schoolSummary?: SchoolSummary;
   messengerIdsMap?: Record<string, string>;
   pushTokensMap?: Record<string, string[]>;
+  conversations?: Record<string, any>[];
+  messengerMessages?: Record<string, any>[];
+  groupMembers?: Record<string, any>[];
+  classBroadcasts?: Record<string, any>[];
+  schoolAnnouncements?: Record<string, any>[];
+  userNotifications?: Record<string, any>[];
+  notificationPreferences?: Record<string, any>[];
+  blockedUsers?: Record<string, any>[];
+  messageMuteSettings?: Record<string, any>[];
+  deviceTokens?: Record<string, any>[];
+  deliveryLogs?: Record<string, any>[];
   syncedAt?: string;
 }
 
@@ -1756,8 +1775,9 @@ async function dispatchPushToTokens(
   let hadFailure = false;
 
   webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+  const runtimeEnv = buildNodeRuntimeEnv();
 
-  for (const entry of tokens.slice(0, 15)) {
+  for (const entry of tokens.slice(0, 25)) {
     if (entry.startsWith('{')) {
       try {
         const sub = JSON.parse(entry) as webpushNs.PushSubscription;
@@ -1769,6 +1789,7 @@ async function dispatchPushToTokens(
               body: safeBody,
               url,
               tag: 'school-alert',
+              data: { url },
             })
           );
           sentAny = true;
@@ -1776,23 +1797,34 @@ async function dispatchPushToTokens(
       } catch {
         hadFailure = true;
       }
-    } else if (eff.fcmServerKey) {
-      try {
-        const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
-          method: 'POST',
-          headers: {
-            Authorization: `key=${eff.fcmServerKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            to: entry,
-            notification: { title: safeTitle, body: safeBody },
-            data: { title: safeTitle, body: safeBody, url },
-          }),
-        });
-        if (fcmResp.ok) sentAny = true;
-        else hadFailure = true;
-      } catch {
+    } else {
+      const v1 = await sendFcmV1Message(runtimeEnv, entry, {
+        title: safeTitle,
+        bodyText: safeBody,
+        url,
+      });
+      if (v1.ok) {
+        sentAny = true;
+      } else if (v1.skipped && eff.fcmServerKey) {
+        try {
+          const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
+            method: 'POST',
+            headers: {
+              Authorization: `key=${eff.fcmServerKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              to: entry,
+              notification: { title: safeTitle, body: safeBody },
+              data: { title: safeTitle, body: safeBody, url },
+            }),
+          });
+          if (fcmResp.ok) sentAny = true;
+          else hadFailure = true;
+        } catch {
+          hadFailure = true;
+        }
+      } else if (!v1.skipped) {
         hadFailure = true;
       }
     }
@@ -3818,13 +3850,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const action = req.body?.action === 'remove' ? 'remove' : 'register';
     const incomingTokens = Array.isArray(req.body?.tokens)
       ? (req.body.tokens as unknown[])
-          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0 && t.trim().length <= 1000)
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0 && t.trim().length <= 1500)
           .map((t) => t.trim())
-          .slice(0, 5)
+          .slice(0, 8)
       : typeof req.body?.token === 'string' && req.body.token.trim()
-        ? [req.body.token.trim().slice(0, 1000)]
+        ? [req.body.token.trim().slice(0, 1500)]
         : [];
 
     if (incomingTokens.length === 0) {
@@ -3833,10 +3866,18 @@ async function startServer(): Promise<void> {
     }
 
     const snap = readPortalSnapshot();
+    if (action === 'remove') {
+      const cleaned = pruneNodeTokensFromSnap(snap, incomingTokens);
+      writePortalSnapshot(cleaned as PortalSnapshot);
+      res.json({ ok: true, removed: incomingTokens.length });
+      return;
+    }
+
     const pending = readPortalPending();
     const studentsArr = [...(snap.students || [])];
     const teachersArr = [...(snap.teachers || [])];
     const pushTokensMap = { ...(snap.pushTokensMap || {}) };
+    const deviceTokens = [...(snap.deviceTokens || [])];
 
     const targetIds = new Set<string>();
     const reqStuId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
@@ -3844,6 +3885,7 @@ async function startServer(): Promise<void> {
     if (reqStuId) targetIds.add(reqStuId);
     if (reqTchId) targetIds.add(reqTchId);
     if (portalSess) {
+      targetIds.add(portalSess.uid);
       targetIds.add(portalSess.recordId);
       (portalSess.linkedStudentIds || []).forEach((sid) => targetIds.add(sid));
     }
@@ -3863,7 +3905,7 @@ async function startServer(): Promise<void> {
 
     const mergeTokens = (existing: unknown) => {
       const arr = Array.isArray(existing) ? existing.map((v) => String(v || '')) : [];
-      return Array.from(new Set([...incomingTokens, ...arr].filter(Boolean))).slice(0, 10);
+      return Array.from(new Set([...incomingTokens, ...arr].filter(Boolean))).slice(0, 12);
     };
 
     targetIds.forEach((tid) => {
@@ -3899,11 +3941,38 @@ async function startServer(): Promise<void> {
       }
     });
 
+    const ownerUid = portalSess?.uid || fbUser?.uid || '';
+    const nowIso = new Date().toISOString();
+    for (const tok of incomingTokens) {
+      const dtId = `dt_${ownerUid}_${tok.slice(-16)}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      const rec = {
+        id: dtId,
+        uid: ownerUid,
+        recordId: portalSess?.recordId || '',
+        role: portalSess?.role || 'user',
+        token: tok,
+        platform: req.body?.platform === 'android' || req.body?.platform === 'ios' ? req.body.platform : 'web',
+        tokenType: tok.startsWith('{') ? 'webpush_vapid' : 'fcm_v1',
+        active: true,
+        updatedAt: nowIso,
+      };
+      const idx = deviceTokens.findIndex((d) => d.id === dtId || d.token === tok);
+      if (idx >= 0) deviceTokens[idx] = rec;
+      else deviceTokens.unshift(rec);
+      try {
+        const fsAuth = await resolveFirestoreAuth(buildNodeRuntimeEnv(), fbUser?.idToken || '');
+        if (fsAuth) await fsSetDoc(fsAuth, 'device_tokens', dtId, rec);
+      } catch {
+        // non-fatal
+      }
+    }
+
     writePortalSnapshot({
       ...snap,
       students: studentsArr,
       teachers: teachersArr,
       pushTokensMap,
+      deviceTokens: deviceTokens.slice(0, 500),
     });
     if (portalSess) writePortalPending(pending);
     res.json({ ok: true, targetCount: targetIds.size });
@@ -4563,6 +4632,17 @@ async function startServer(): Promise<void> {
       libraryBooks: nextLibraryBooks,
       messengerIdsMap: prev.messengerIdsMap || {},
       pushTokensMap: prev.pushTokensMap || {},
+      conversations: prev.conversations || [],
+      messengerMessages: prev.messengerMessages || [],
+      groupMembers: prev.groupMembers || [],
+      classBroadcasts: prev.classBroadcasts || [],
+      schoolAnnouncements: prev.schoolAnnouncements || [],
+      userNotifications: prev.userNotifications || [],
+      notificationPreferences: prev.notificationPreferences || [],
+      blockedUsers: prev.blockedUsers || [],
+      messageMuteSettings: prev.messageMuteSettings || [],
+      deviceTokens: prev.deviceTokens || [],
+      deliveryLogs: prev.deliveryLogs || [],
       syncedAt: new Date().toISOString(),
     };
 
@@ -5634,12 +5714,17 @@ async function startServer(): Promise<void> {
 
     const body = req.body as Record<string, unknown>;
     const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
-    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
+    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 2000) : '';
     const sendWhatsapp = Boolean(body.sendWhatsapp);
     const sendAlerts = body.sendAlerts !== undefined ? Boolean(body.sendAlerts) : sendWhatsapp;
 
     if (!subject || !messageBody) {
       res.status(400).json({ error: 'Subject and message body are required.' });
+      return;
+    }
+    const textCheck = validateNodeTextOnlyPayload(messageBody, body, 200);
+    if (!textCheck.ok) {
+      res.status(400).json({ error: textCheck.error, wordCount: textCheck.wordCount });
       return;
     }
 
@@ -6416,26 +6501,31 @@ async function startServer(): Promise<void> {
       recordedBy: actor.uid,
     };
 
+    const eventTimeIso = typeof req.body?.eventTime === 'string' && req.body.eventTime ? req.body.eventTime : new Date().toISOString();
+    const serverSyncTimeIso = new Date().toISOString();
+    payload.eventTime = eventTimeIso;
+    payload.serverSyncTime = serverSyncTimeIso;
+
     const pending = readPortalPending();
     pending.push({
       id: `pqr_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
       kind: 'attendance',
       docId,
       payload,
-      createdAt: new Date().toISOString(),
+      createdAt: serverSyncTimeIso,
     });
     attArr.unshift({ id: docId, ...payload });
 
     const scannersArr = [...(snap.scanners || [])];
     const scIdx = scannersArr.findIndex((sc) => sc.id === scannerId);
     if (scIdx >= 0) {
-      scannersArr[scIdx] = { ...scannersArr[scIdx], online: true, lastSeenAt: new Date().toISOString() };
+      scannersArr[scIdx] = { ...scannersArr[scIdx], online: true, lastSeenAt: serverSyncTimeIso };
       pending.push({
         id: `psc_${nowMs}`,
         kind: 'scanner_upsert',
         docId: scannerId,
         payload: scannersArr[scIdx],
-        createdAt: new Date().toISOString(),
+        createdAt: serverSyncTimeIso,
       });
     }
 
@@ -6454,16 +6544,17 @@ async function startServer(): Promise<void> {
     let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
     let messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
     let pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    const defaultMsg = `${personNameBn} (${today}) — উপস্থিতি নিশ্চিত (${eventType === 'Exit' ? 'প্রস্থান' : 'প্রবেশ'})`;
+    const msg =
+      typeof req.body?.whatsappMessage === 'string' && req.body.whatsappMessage.trim()
+        ? req.body.whatsappMessage.trim()
+        : defaultMsg;
+    const msgEn =
+      typeof req.body?.messageEn === 'string' && req.body.messageEn.trim()
+        ? req.body.messageEn.trim()
+        : `${personNameEn || personNameBn} (${today} ${timeLabel}) — ${eventType === 'Exit' ? 'Gate Out' : 'Gate In'}`;
+
     if (qrTplAllowed && shouldSendAlerts) {
-      const defaultMsg = `${personNameBn} (${today}) — উপস্থিতি নিশ্চিত (${eventType === 'Exit' ? 'প্রস্থান' : 'প্রবেশ'})`;
-      const msg =
-        typeof req.body?.whatsappMessage === 'string' && req.body.whatsappMessage.trim()
-          ? req.body.whatsappMessage.trim()
-          : defaultMsg;
-      const msgEn =
-        typeof req.body?.messageEn === 'string' && req.body.messageEn.trim()
-          ? req.body.messageEn.trim()
-          : msg;
       const targets =
         holderType === 'student'
           ? collectStudentNotificationTargets(snap, resolvedPersonId)
@@ -6518,15 +6609,51 @@ async function startServer(): Promise<void> {
     }
 
     writePortalPending(pending);
-    const updatedSnap = {
+    let updatedSnap: Record<string, any> = {
       ...snap,
       attendance: attArr,
       scanners: scannersArr,
       notifications: notifArr,
     };
+
+    if (shouldSendAlerts) {
+      const gateAlertRes = await recordGateScanNotificationsNode(
+        {
+          app,
+          readPortalSnapshot: () => readPortalSnapshot() as Record<string, any>,
+          writePortalSnapshot: (next) => writePortalSnapshot(next as PortalSnapshot),
+          verifyPortalToken,
+          verifyAuthenticatedUser,
+          getSuperAdminEmail,
+          buildNodeRuntimeEnv,
+          getEffectiveIntegrations,
+          ensureServerVapidKeys,
+        },
+        {
+          snap: updatedSnap,
+          student: student || null,
+          teacher: teacher || null,
+          holderType,
+          eventType,
+          operationId,
+          today,
+          timeLabel,
+          eventTimeIso,
+          serverSyncTimeIso,
+          personCode,
+          personNameBn,
+          personNameEn,
+          messageBn: msg,
+          messageEn: msgEn,
+        }
+      );
+      updatedSnap = gateAlertRes.snap;
+      if (gateAlertRes.pushStatus !== 'None') pushStatus = gateAlertRes.pushStatus as 'None' | 'Pending' | 'Sent' | 'Failed';
+    }
+
     writePortalSnapshot({
-      ...updatedSnap,
-      schoolSummary: buildServerSchoolSummary(updatedSnap, snap.schoolSummary),
+      ...(updatedSnap as PortalSnapshot),
+      schoolSummary: buildServerSchoolSummary(updatedSnap as PortalSnapshot, snap.schoolSummary),
     });
     res.json({
       ok: true,
@@ -7048,6 +7175,18 @@ async function startServer(): Promise<void> {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
     res.sendFile(targetPath);
+  });
+
+  registerCentralMessengerRoutes({
+    app,
+    readPortalSnapshot: () => readPortalSnapshot() as Record<string, any>,
+    writePortalSnapshot: (next) => writePortalSnapshot(next as PortalSnapshot),
+    verifyPortalToken,
+    verifyAuthenticatedUser,
+    getSuperAdminEmail,
+    buildNodeRuntimeEnv,
+    getEffectiveIntegrations,
+    ensureServerVapidKeys,
   });
 
   app.all('/api/*', (req: Request, res: Response) => {

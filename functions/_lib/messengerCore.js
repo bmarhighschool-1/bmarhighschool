@@ -3024,3 +3024,99 @@ export async function processMetaWebhookPayload(payload, env = {}) {
 
   return { processed, skipped };
 }
+
+export async function sendFcmV1Message(
+  env = {},
+  token = '',
+  { title = 'স্কুল নোটিফিকেশন', bodyText = '', url = '/', data = {} } = {}
+) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken || cleanToken.startsWith('{')) {
+    return { ok: false, skipped: true, removeToken: false, error: 'Invalid FCM registration token' };
+  }
+  const saAuth = await getGoogleServiceAccessToken(env, [
+    'https://www.googleapis.com/auth/firebase.messaging',
+  ]);
+  const activeFb = await resolveActiveFirebaseConfigWithKV(env).catch(() => ({ config: null }));
+  const projectId = saAuth?.projectId || activeFb?.config?.projectId || readEnv(env, 'FIREBASE_PROJECT_ID', 'VITE_FIREBASE_PROJECT_ID');
+  if (!saAuth?.accessToken || !projectId) {
+    return { ok: false, skipped: true, removeToken: false, error: 'FCM HTTP v1 service account not configured' };
+  }
+
+  const safeTitle = String(title || 'স্কুল নোটিফিকেশন').trim().slice(0, 140) || 'স্কুল নোটিফিকেশন';
+  const safeBody = String(bodyText || '').trim().slice(0, 600);
+  const safeUrl = String(url || '/').trim() || '/';
+  const stringData = {
+    title: safeTitle,
+    body: safeBody,
+    url: safeUrl,
+  };
+  if (data && typeof data === 'object') {
+    for (const [k, v] of Object.entries(data)) {
+      if (v !== undefined && v !== null) {
+        stringData[String(k).slice(0, 40)] = String(v).slice(0, 500);
+      }
+    }
+  }
+
+  try {
+    const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`;
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${saAuth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          token: cleanToken,
+          notification: {
+            title: safeTitle,
+            body: safeBody,
+          },
+          data: stringData,
+          android: {
+            priority: 'HIGH',
+            notification: {
+              channel_id: 'school_messenger_alerts',
+              click_action: 'FLUTTER_NOTIFICATION_CLICK',
+            },
+          },
+          webpush: {
+            headers: {
+              Urgency: 'high',
+            },
+            fcm_options: {
+              link: safeUrl,
+            },
+          },
+        },
+      }),
+    });
+    if (resp.ok) {
+      return { ok: true, skipped: false, removeToken: false };
+    }
+    const errJson = await resp.json().catch(() => ({}));
+    const errStatus = String(errJson?.error?.status || '');
+    const errMsg = String(errJson?.error?.message || `FCM HTTP v1 ${resp.status}`);
+    const fcmCode = Array.isArray(errJson?.error?.details)
+      ? String(errJson.error.details.find((d) => d?.errorCode)?.errorCode || '')
+      : '';
+    const removeToken =
+      resp.status === 404 ||
+      resp.status === 410 ||
+      errStatus === 'NOT_FOUND' ||
+      fcmCode === 'UNREGISTERED' ||
+      errMsg.includes('UNREGISTERED') ||
+      errMsg.includes('Requested entity was not found');
+    return { ok: false, skipped: false, removeToken, error: errMsg };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      removeToken: false,
+      error: err instanceof Error ? err.message : 'FCM v1 network failure',
+    };
+  }
+}
+

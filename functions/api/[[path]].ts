@@ -1,4 +1,9 @@
 import { fsGetDoc, resolveFirestoreAuth } from '../_lib/messengerCore.js';
+import {
+  handleCentralMessengerCf,
+  recordGateScanNotificationsCf,
+  validateTextOnlyServer,
+} from '../_lib/centralMessengerCf.js';
 
 interface KVNamespaceLike {
   get(key: string): Promise<string | null>;
@@ -136,6 +141,17 @@ interface PortalSnapshot {
   schoolSummary?: SchoolSummaryPayload;
   messengerIdsMap?: Record<string, string>;
   pushTokensMap?: Record<string, string[]>;
+  conversations?: Record<string, unknown>[];
+  messengerMessages?: Record<string, unknown>[];
+  groupMembers?: Record<string, unknown>[];
+  classBroadcasts?: Record<string, unknown>[];
+  schoolAnnouncements?: Record<string, unknown>[];
+  userNotifications?: Record<string, unknown>[];
+  notificationPreferences?: Record<string, unknown>[];
+  blockedUsers?: Record<string, unknown>[];
+  messageMuteSettings?: Record<string, unknown>[];
+  deviceTokens?: Record<string, unknown>[];
+  deliveryLogs?: Record<string, unknown>[];
   syncedAt?: string;
 }
 
@@ -1694,6 +1710,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         : prev.libraryBooks || [],
       messengerIdsMap: prev.messengerIdsMap || {},
       pushTokensMap: prev.pushTokensMap || {},
+      conversations: prev.conversations || [],
+      messengerMessages: prev.messengerMessages || [],
+      groupMembers: prev.groupMembers || [],
+      classBroadcasts: prev.classBroadcasts || [],
+      schoolAnnouncements: prev.schoolAnnouncements || [],
+      userNotifications: prev.userNotifications || [],
+      notificationPreferences: prev.notificationPreferences || [],
+      blockedUsers: prev.blockedUsers || [],
+      messageMuteSettings: prev.messageMuteSettings || [],
+      deviceTokens: prev.deviceTokens || [],
+      deliveryLogs: prev.deliveryLogs || [],
       syncedAt: new Date().toISOString(),
     };
 
@@ -2368,9 +2395,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const body = await parseJsonBody(request);
     const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
-    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
+    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 2000) : '';
     if (!subject || !messageBody) {
       return jsonResponse({ error: 'Subject and message body are required.' }, 400);
+    }
+    const textCheck = validateTextOnlyServer(messageBody, body, 200);
+    if (!textCheck.ok) {
+      return jsonResponse({ error: textCheck.error, wordCount: textCheck.wordCount }, 400);
     }
 
     const normalizeRecipientType = (raw: unknown): 'teacher' | 'staff' | 'student' | 'all_staff' =>
@@ -2909,19 +2940,55 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     };
 
     const pending = await readPortalPending(env);
+    const eventTimeIso = typeof body.eventTime === 'string' && body.eventTime ? body.eventTime : new Date().toISOString();
+    const serverSyncTimeIso = new Date().toISOString();
+    payload.eventTime = eventTimeIso;
+    payload.serverSyncTime = serverSyncTimeIso;
     pending.push({
       id: `pqr_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
       kind: 'attendance',
       docId,
       payload,
-      createdAt: new Date().toISOString(),
+      createdAt: serverSyncTimeIso,
     });
     attArr.unshift({ id: docId, ...payload });
     await writePortalPending(env, pending);
-    const nextSnap = { ...snap, attendance: attArr };
+
+    const nextSnapBase = { ...snap, attendance: attArr };
+    const defaultGateBn = `${personNameBn || personNameEn} (${today} ${timeLabel}) — ${eventType === 'Exit' ? 'গেট আউট (প্রস্থান)' : 'গেট ইন (প্রবেশ)'}`;
+    const gateMsgBn =
+      typeof body.whatsappMessage === 'string' && body.whatsappMessage.trim()
+        ? body.whatsappMessage.trim()
+        : defaultGateBn;
+    const gateMsgEn =
+      typeof body.messageEn === 'string' && body.messageEn.trim()
+        ? body.messageEn.trim()
+        : `${personNameEn || personNameBn} (${today} ${timeLabel}) — ${eventType === 'Exit' ? 'Gate Out' : 'Gate In'}`;
+
+    const gateRes = body.sendAlerts !== false
+      ? await recordGateScanNotificationsCf({
+          env,
+          snap: nextSnapBase,
+          student,
+          teacher,
+          holderType,
+          eventType,
+          operationId,
+          today,
+          timeLabel,
+          eventTimeIso,
+          serverSyncTimeIso,
+          personCode,
+          personNameBn,
+          personNameEn,
+          messageBn: gateMsgBn,
+          messageEn: gateMsgEn,
+        })
+      : { snap: nextSnapBase, pushStatus: 'None' };
+
     await writePortalSnapshot(env, {
-      ...nextSnap,
-      schoolSummary: buildCfSchoolSummary(nextSnap, snap.schoolSummary),
+      ...gateRes.snap,
+      schoolSummary: buildCfSchoolSummary(gateRes.snap, snap.schoolSummary),
     });
 
     return jsonResponse({
@@ -2937,6 +3004,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         studentCode: personCode,
       },
       whatsappStatus: 'None',
+      pushStatus: gateRes.pushStatus,
     });
   }
 
@@ -3199,6 +3267,21 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
     return jsonResponse({ ok: true, id: docId });
   }
+
+  // 25. Central Messenger & Unified Push Token Routes
+  const cmResponse = await handleCentralMessengerCf({
+    request,
+    env,
+    route,
+    method,
+    snap: await readPortalSnapshot(env),
+    writeSnap: (next: unknown) => writePortalSnapshot(env, next as PortalSnapshot),
+    readPending: () => readPortalPending(env),
+    writePending: (items: unknown[]) => writePortalPending(env, items as PendingPortalWrite[]),
+    verifyPortalToken,
+    resolveCfPortalPermissionsLive,
+  });
+  if (cmResponse) return cmResponse;
 
   return jsonResponse({ error: `API route not found: ${method} /api${route}` }, 404);
 }

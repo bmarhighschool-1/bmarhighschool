@@ -27,8 +27,11 @@ import { Bell, MessageCircle, ExternalLink, X } from 'lucide-react';
 import {
   buildMessengerConnectUrl,
   cleanMessengerPageUsername,
+  getActiveBearerToken,
   registerPushForActiveUser,
+  unregisterPushTokenOnLogout,
 } from './lib/notifications';
+import { playMessengerSound, shouldPlaySoundForEvent, unlockMessengerAudio } from './lib/messengerSound';
 import {
   auth,
   db,
@@ -56,8 +59,12 @@ import {
   clearSyncedOperations,
   clearSyncedUploads,
   getCachedSnapshot,
+  listPendingMessengerMessages,
   listPendingOperations,
   listPendingUploads,
+  loadMessengerCache,
+  removePendingMessengerMessage,
+  saveMessengerCache,
   updateOperationStatus,
   updateUploadStatus,
   type OfflineEntityType,
@@ -87,9 +94,12 @@ import { NoticesBannersView } from './components/views/NoticesBannersView';
 import { SettingsAndLogsView } from './components/views/SettingsAndLogsView';
 import { PersonalPortalView } from './components/views/PersonalPortalView';
 import { LibraryView } from './components/views/LibraryView';
+import { CentralMessenger } from './components/CentralMessenger';
+import { OfficialAnnouncementPopup } from './components/OfficialAnnouncementPopup';
 import {
   type AttendanceEvent,
   type AuditLog,
+  type CentralMessengerBootstrapResponse,
   type DailyEvaluation,
   type ExamMark,
   type FinanceLedgerEntry,
@@ -97,6 +107,7 @@ import {
   type HomeBanner,
   type Language,
   type LibraryBook,
+  type MessengerCategory,
   type MessengerLogItem,
   type MessengerSettingsDoc,
   type Notice,
@@ -261,6 +272,15 @@ function SchoolAppContent() {
   const [showPushPrompt, setShowPushPrompt] = useState(false);
   const [pushPromptBusy, setPushPromptBusy] = useState(false);
   const pushAutoRegisteredUidRef = useRef<string | null>(null);
+
+  const [messengerOpen, setMessengerOpen] = useState(false);
+  const [messengerLoading, setMessengerLoading] = useState(false);
+  const [messengerBootstrap, setMessengerBootstrap] =
+    useState<CentralMessengerBootstrapResponse | null>(null);
+  const [messengerInitialCategory, setMessengerInitialCategory] =
+    useState<MessengerCategory>('all');
+  const [messengerInitialConversationId, setMessengerInitialConversationId] = useState('');
+  const seenNotificationIdsRef = useRef<Set<string> | null>(null);
 
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
@@ -441,8 +461,238 @@ function SchoolAppContent() {
     setPendingUploads(uploads.filter((u) => u.status !== 'Synced'));
   }, []);
 
+  const getCentralAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const bearer = await getActiveBearerToken(portalSession?.token || null);
+    return bearer ? { Authorization: `Bearer ${bearer}` } : {};
+  }, [portalSession?.token]);
+
+  const fetchCentralBootstrap = useCallback(async () => {
+    if (!activeUser) {
+      setMessengerBootstrap(null);
+      return;
+    }
+    if (!navigator.onLine) {
+      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(activeUser.uid);
+      if (cached) setMessengerBootstrap(cached);
+      return;
+    }
+    const headers = await getCentralAuthHeaders();
+    if (!headers.Authorization) return;
+    setMessengerLoading(true);
+    try {
+      const resp = await fetch('/api/central-messenger/bootstrap', { headers });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as CentralMessengerBootstrapResponse;
+      if (!data.ok) return;
+      setMessengerBootstrap(data);
+      void saveMessengerCache(activeUser.uid, data);
+
+      const incoming = data.userNotifications || [];
+      if (seenNotificationIdsRef.current === null) {
+        seenNotificationIdsRef.current = new Set(incoming.map((n) => n.id));
+      } else {
+        const newlyArrived = incoming.filter(
+          (n) => !n.read && !seenNotificationIdsRef.current!.has(n.id)
+        );
+        incoming.forEach((n) => seenNotificationIdsRef.current!.add(n.id));
+        if (newlyArrived.length > 0) {
+          const newest = newlyArrived[0];
+          if (
+            shouldPlaySoundForEvent({
+              prefs: data.notificationPreference,
+              muteSettings: data.muteSettings,
+              category: newest.category as MessengerCategory,
+              conversationId: newest.conversationId,
+              senderUid: undefined,
+            })
+          ) {
+            const preset =
+              data.notificationPreference?.soundPreset ||
+              data.notificationPreference?.selectedPreset ||
+              'default_chime';
+            const vol = Math.round((data.notificationPreference?.volume ?? 0.75) * 100);
+            void playMessengerSound(preset, vol);
+          }
+        }
+      }
+    } catch {
+      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(activeUser.uid);
+      if (cached) setMessengerBootstrap(cached);
+    } finally {
+      setMessengerLoading(false);
+    }
+  }, [activeUser, getCentralAuthHeaders]);
+
+  const flushOfflineMessengerQueue = useCallback(async () => {
+    if (!navigator.onLine || !activeUser) return;
+    const pendingMsgs = await listPendingMessengerMessages();
+    if (pendingMsgs.length === 0) return;
+    const headers = await getCentralAuthHeaders();
+    if (!headers.Authorization) return;
+    for (const item of pendingMsgs) {
+      try {
+        const p = item.payload || {};
+        const resp = await fetch('/api/central-messenger/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({
+            kind: item.conversationType,
+            conversationId: item.conversationId,
+            text: item.text,
+            clientMessageId: item.clientMessageId,
+            clientCreatedAt: item.clientCreatedAt,
+            className: p.className,
+            section: p.section,
+            includeParents: p.includeParents,
+          }),
+        });
+        if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+          await removePendingMessengerMessage(item.clientMessageId);
+        }
+      } catch {
+        // retry on next online event
+      }
+    }
+    await fetchCentralBootstrap();
+  }, [activeUser, getCentralAuthHeaders, fetchCentralBootstrap]);
+
+  // Bootstrap Central Messenger & listen for Service Worker deep-links
+  useEffect(() => {
+    seenNotificationIdsRef.current = null;
+    if (!activeUser) {
+      setMessengerBootstrap(null);
+      return;
+    }
+    void fetchCentralBootstrap();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void fetchCentralBootstrap();
+      }
+    }, 12_000);
+    return () => window.clearInterval(timer);
+  }, [activeUser?.uid, fetchCentralBootstrap]);
+
+  useEffect(() => {
+    const applyDeepLink = (params: {
+      openMessenger?: boolean;
+      conversationId?: string;
+      category?: string;
+    }) => {
+      if (!activeUser) return;
+      if (params.openMessenger || params.conversationId || params.category) {
+        if (params.category) {
+          setMessengerInitialCategory(params.category as MessengerCategory);
+        }
+        if (params.conversationId) {
+          setMessengerInitialConversationId(params.conversationId);
+        }
+        setMessengerOpen(true);
+      }
+    };
+
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('openMessenger') === '1' || sp.get('conversationId') || sp.get('category')) {
+        applyDeepLink({
+          openMessenger: sp.get('openMessenger') === '1',
+          conversationId: sp.get('conversationId') || '',
+          category: sp.get('category') || 'all',
+        });
+      }
+    } catch {
+      // ignore
+    }
+
+    const onSwMessage = (ev: MessageEvent) => {
+      const d = ev.data as {
+        type?: string;
+        conversationId?: string;
+        category?: string;
+      } | null;
+      if (d?.type === 'MESSENGER_DEEP_LINK') {
+        applyDeepLink({
+          openMessenger: true,
+          conversationId: d.conversationId || '',
+          category: d.category || 'all',
+        });
+        void fetchCentralBootstrap();
+      }
+    };
+
+    navigator.serviceWorker?.addEventListener?.('message', onSwMessage);
+    const unlockOnce = () => unlockMessengerAudio();
+    window.addEventListener('pointerdown', unlockOnce, { once: true });
+    return () => {
+      navigator.serviceWorker?.removeEventListener?.('message', onSwMessage);
+      window.removeEventListener('pointerdown', unlockOnce);
+    };
+  }, [activeUser, fetchCentralBootstrap]);
+
   const handleSyncNow = useCallback(async () => {
-    if (!navigator.onLine || !firebaseUser || !isFirebaseConfigured || !db) return;
+    if (!navigator.onLine || !activeUser) return;
+
+    await flushOfflineMessengerQueue();
+
+    if (portalSession?.token) {
+      const ops = await listPendingOperations();
+      const portalAttendanceOps = ops.filter(
+        (o) =>
+          (o.status === 'Pending' || o.status === 'Failed') &&
+          o.type === 'attendance' &&
+          o.payload?._portalRawToken
+      );
+      if (portalAttendanceOps.length > 0) {
+        setSyncing(true);
+        try {
+          for (const op of portalAttendanceOps) {
+            await updateOperationStatus(op.operationId, 'Syncing');
+            try {
+              const p = op.payload || {};
+              const resp = await fetch('/api/portal/qr-scan', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${portalSession.token}`,
+                },
+                body: JSON.stringify({
+                  rawToken: p._portalRawToken,
+                  scanMode: p._portalScanMode || p.eventType || 'Entry',
+                  eventId: op.operationId,
+                  eventTime: p.eventTime || op.createdAtIso,
+                  deviceId: p.deviceId || 'offline_device',
+                  deviceName: p.deviceName || 'Offline Scanner',
+                  isLate: Boolean(p.isLate),
+                  isEarlyExit: Boolean(p.isEarlyExit),
+                  sendWhatsapp: true,
+                  sendAlerts: true,
+                  whatsappMessage: (p._gateAlertMeta as { messageBn?: string } | undefined)?.messageBn,
+                  messageEn: (p._gateAlertMeta as { messageEn?: string } | undefined)?.messageEn,
+                }),
+              });
+              if (resp.ok || resp.status === 409) {
+                await updateOperationStatus(op.operationId, 'Synced', undefined);
+              } else {
+                await updateOperationStatus(op.operationId, 'Failed', `HTTP ${resp.status}`);
+              }
+            } catch (err) {
+              await updateOperationStatus(
+                op.operationId,
+                'Failed',
+                err instanceof Error ? err.message : 'Sync failed'
+              );
+            }
+          }
+          await clearSyncedOperations();
+          await refreshPending();
+          await fetchCentralBootstrap();
+        } finally {
+          setSyncing(false);
+        }
+      }
+      return;
+    }
+
+    if (!firebaseUser || !isFirebaseConfigured || !db) return;
 
     const [uploads, ops] = await Promise.all([listPendingUploads(), listPendingOperations()]);
     const uploadsToSync = uploads.filter((u) => u.status === 'Pending' || u.status === 'Failed');
@@ -515,10 +765,33 @@ function SchoolAppContent() {
             ? replaceOfflineQueuedUrls(op.secondaryWrites, uploadedUrlMap)
             : undefined;
 
+          const gateAlertMeta = resolvedPayload._gateAlertMeta as
+            | {
+                messageType: string;
+                studentId: string;
+                studentNameBn: string;
+                studentNameEn: string;
+                scanMode: string;
+                eventId: string;
+                eventTime: string;
+                messageBn: string;
+                messageEn: string;
+                recipientName: string;
+                ownerUid: string;
+                parentUid: string;
+                guardianOptIn: boolean;
+              }
+            | null
+            | undefined;
+
           const cleanBase: Record<string, unknown> = { ...resolvedPayload };
           delete cleanBase.id;
           delete cleanBase.createdAt;
           delete cleanBase.updatedAt;
+          delete cleanBase._gateAlertMeta;
+          delete cleanBase._portalRawToken;
+          delete cleanBase._portalScanMode;
+          delete cleanBase.eventTime;
 
           const collectionName = OFFLINE_ENTITY_COLLECTION[op.type];
           const primaryRef = doc(db, collectionName, op.docId);
@@ -570,6 +843,17 @@ function SchoolAppContent() {
 
           await batch.commit();
           await updateOperationStatus(op.operationId, 'Synced', undefined);
+
+          if (op.type === 'attendance' && gateAlertMeta && gateAlertMeta.guardianOptIn !== false) {
+            const headers = await getCentralAuthHeaders();
+            if (headers.Authorization) {
+              void fetch('/api/central-messenger/gate-alert', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...headers },
+                body: JSON.stringify(gateAlertMeta),
+              }).catch(() => {});
+            }
+          }
         } catch (err) {
           await updateOperationStatus(
             op.operationId,
@@ -582,16 +866,25 @@ function SchoolAppContent() {
       await clearSyncedUploads();
       await clearSyncedOperations();
       await refreshPending();
+      await fetchCentralBootstrap();
     } finally {
       setSyncing(false);
     }
-  }, [firebaseUser, refreshPending]);
+  }, [
+    activeUser,
+    portalSession?.token,
+    firebaseUser,
+    refreshPending,
+    flushOfflineMessengerQueue,
+    fetchCentralBootstrap,
+    getCentralAuthHeaders,
+  ]);
 
   useEffect(() => {
-    if (!isOffline && firebaseUser) {
+    if (!isOffline && activeUser) {
       void handleSyncNow();
     }
-  }, [isOffline, firebaseUser, handleSyncNow]);
+  }, [isOffline, activeUser, handleSyncNow]);
 
   // Auth listener & server-verified Super Admin authorization
   useEffect(() => {
@@ -2201,6 +2494,13 @@ function SchoolAppContent() {
 
   const handleSignOut = async () => {
     setAuthBannerMsg(null);
+    await unregisterPushTokenOnLogout({
+      portalToken: portalSession?.token || null,
+      user: activeUser || undefined,
+    }).catch(() => {});
+    setMessengerOpen(false);
+    setMessengerBootstrap(null);
+    seenNotificationIdsRef.current = null;
     try {
       window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
     } catch {
@@ -2379,6 +2679,44 @@ function SchoolAppContent() {
     portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
 
   const totalPendingCount = pendingOps.length + pendingUploads.length;
+  const messengerUnreadCount = messengerBootstrap?.unreadCount || 0;
+
+  const handleDismissAnnouncementPopup = async (notifId: string) => {
+    try {
+      const headers = await getCentralAuthHeaders();
+      if (!headers.Authorization) return;
+      await fetch('/api/central-messenger/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ notificationIds: [notifId], dismissPopupOnly: true }),
+      });
+      await fetchCentralBootstrap();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleOpenPopupNotification = async (notif: {
+    id: string;
+    category: string;
+    conversationId?: string;
+  }) => {
+    try {
+      const headers = await getCentralAuthHeaders();
+      if (headers.Authorization) {
+        void fetch('/api/central-messenger/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({ notificationIds: [notif.id] }),
+        }).then(() => fetchCentralBootstrap());
+      }
+    } catch {
+      // ignore
+    }
+    setMessengerInitialCategory((notif.category || 'all') as MessengerCategory);
+    setMessengerInitialConversationId(notif.conversationId || '');
+    setMessengerOpen(true);
+  };
 
   if (mode === 'public' || !activeUser) {
     return (
@@ -2408,12 +2746,46 @@ function SchoolAppContent() {
           onSignInClick={handleGoogleSignIn}
           onCredentialLogin={handleCredentialLogin}
           onOpenPortal={() => setMode('workspace')}
+          messengerUnreadCount={messengerUnreadCount}
+          onOpenMessenger={() => {
+            setMessengerInitialCategory('all');
+            setMessengerInitialConversationId('');
+            setMessengerOpen(true);
+          }}
         />
+        {activeUser && (
+          <>
+            <OfficialAnnouncementPopup
+              lang={lang}
+              schoolNameBn={settings.nameBn}
+              schoolNameEn={settings.nameEn}
+              notifications={messengerBootstrap?.userNotifications || []}
+              onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
+              onOpenNotification={(n) => void handleOpenPopupNotification(n)}
+            />
+            <CentralMessenger
+              open={messengerOpen}
+              onClose={() => setMessengerOpen(false)}
+              lang={lang}
+              user={activeUser}
+              settings={settings}
+              students={students}
+              bootstrap={messengerBootstrap}
+              loading={messengerLoading}
+              isOffline={isOffline}
+              initialCategory={messengerInitialCategory}
+              initialConversationId={messengerInitialConversationId}
+              onRefresh={fetchCentralBootstrap}
+              getAuthHeaders={getCentralAuthHeaders}
+            />
+          </>
+        )}
       </>
     );
   }
 
   return (
+    <>
     <WorkspaceShell
       lang={lang}
       onLangChange={setLang}
@@ -2428,6 +2800,12 @@ function SchoolAppContent() {
       isCredentialSession={isCredentialSession}
       onBackToPublic={() => setMode('public')}
       onSignOut={() => void handleSignOut()}
+      messengerUnreadCount={messengerUnreadCount}
+      onOpenMessenger={() => {
+        setMessengerInitialCategory('all');
+        setMessengerInitialConversationId('');
+        setMessengerOpen(true);
+      }}
     >
       {authBannerMsg && (
         <div className="mb-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
@@ -2605,6 +2983,8 @@ function SchoolAppContent() {
             serverCapabilities={serverCapabilities}
             portalToken={portalSession?.token || null}
             onPortalSyncSuccess={refreshPortal}
+            centralBootstrap={messengerBootstrap}
+            onRefreshCentralBootstrap={fetchCentralBootstrap}
             onCapabilitiesChange={setServerCapabilities}
           />
         )}
@@ -2777,6 +3157,30 @@ function SchoolAppContent() {
         </div>
       )}
     </WorkspaceShell>
+    <OfficialAnnouncementPopup
+      lang={lang}
+      schoolNameBn={settings.nameBn}
+      schoolNameEn={settings.nameEn}
+      notifications={messengerBootstrap?.userNotifications || []}
+      onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
+      onOpenNotification={(n) => void handleOpenPopupNotification(n)}
+    />
+    <CentralMessenger
+      open={messengerOpen}
+      onClose={() => setMessengerOpen(false)}
+      lang={lang}
+      user={activeUser}
+      settings={settings}
+      students={students}
+      bootstrap={messengerBootstrap}
+      loading={messengerLoading}
+      isOffline={isOffline}
+      initialCategory={messengerInitialCategory}
+      initialConversationId={messengerInitialConversationId}
+      onRefresh={fetchCentralBootstrap}
+      getAuthHeaders={getCentralAuthHeaders}
+    />
+    </>
   );
 }
 
