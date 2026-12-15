@@ -26,6 +26,7 @@ import {
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
 import { isRealFacultyOrStaff } from '../lib/schoolSummary';
+import { PWAInstallButton } from './PWAInstallButton';
 import type {
   HomeBanner,
   Language,
@@ -314,7 +315,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             </a>
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            <PWAInstallButton lang={lang} />
             {user ? (
               <button
                 type="button"

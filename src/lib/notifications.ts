@@ -142,7 +142,9 @@ export async function registerPushForActiveUser({
   const collectedTokens: string[] = [];
   let registration: ServiceWorkerRegistration | null = null;
   try {
-    registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/' });
+    registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
+      scope: '/firebase-cloud-messaging-push-scope',
+    });
     await navigator.serviceWorker.ready;
   } catch (err) {
     return {

@@ -120,6 +120,8 @@ const OFFLINE_ENTITY_COLLECTION: Record<OfflineEntityType, string> = {
   student: 'students',
   teacher: 'teachers',
   fee: 'student_fees',
+  ledger: 'finance_ledger',
+  library: 'library_books',
   exam_mark: 'exam_marks',
   notice: 'notices',
   banner: 'home_banners',

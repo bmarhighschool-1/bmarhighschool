@@ -1,42 +1,4 @@
-
-// public/firebase-messaging-sw.js (লাইন ২০ - ৩২ প্রতিস্থাপন করুন)
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/')) return;
-
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
-          return res;
-        })
-        .catch(() => caches.match('/') || caches.match('/index.html'))
-    );
-    return;
-  }
-
-  // স্ট্যাটিক অ্যাসেট (JS, CSS, Images, Fonts) ক্যাশ করা
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
-  );
-});
-
+// Dedicated push notification service worker (registered on push scope so Workbox PWA SW owns '/')
 self.addEventListener('push', (event) => {
   let payload = {};
   if (event.data) {
@@ -56,7 +18,7 @@ self.addEventListener('push', (event) => {
   const title = payload.title || notif.title || data.title || 'স্কুল নোটিফিকেশন';
   const body = payload.body || notif.body || data.body || 'নতুন বার্তা এসেছে।';
   const url = payload.url || data.url || '/';
-  const icon = payload.icon || notif.icon || '/src/assets/images/school_crest_emblem_1796501622358.jpg';
+  const icon = payload.icon || notif.icon || '/pwa-192x192.png';
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -92,4 +54,3 @@ self.addEventListener('notificationclick', (event) => {
     })
   );
 });
-

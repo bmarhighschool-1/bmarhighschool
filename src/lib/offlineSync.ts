@@ -23,11 +23,20 @@ export type OfflineEntityType =
   | 'student'
   | 'teacher'
   | 'fee'
+  | 'ledger'
+  | 'library'
   | 'exam_mark'
   | 'notice'
   | 'banner';
 
 export type OfflineActionType = 'create' | 'update' | 'delete';
+
+export interface SecondaryWriteSpec {
+  collection: string;
+  docId: string;
+  data: Record<string, unknown>;
+  deleteDoc?: boolean;
+}
 
 export interface PendingOperation {
   operationId: string;
@@ -35,12 +44,7 @@ export interface PendingOperation {
   action?: OfflineActionType;
   docId: string;
   payload: Record<string, unknown>;
-  secondaryWrites?: Array<{
-    collection: string;
-    docId: string;
-    data: Record<string, unknown>;
-    deleteDoc?: boolean;
-  }>;
+  secondaryWrites?: SecondaryWriteSpec[];
   status: SyncStatus;
   retryCount?: number;
   errorMessage?: string;
@@ -164,6 +168,20 @@ export async function enqueueOfflineOperation(
     retryCount: op.retryCount ?? 0,
     createdAtIso: nowIso,
     updatedAtIso: nowIso,
+  });
+}
+
+export async function enqueueOperation(
+  op: Omit<PendingOperation, 'operationId' | 'status' | 'createdAtIso'> & {
+    operationId?: string;
+  }
+): Promise<void> {
+  const operationId =
+    op.operationId ||
+    `op_${op.type}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  await enqueueOfflineOperation({
+    ...op,
+    operationId,
   });
 }
 

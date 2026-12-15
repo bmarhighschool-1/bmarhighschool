@@ -712,7 +712,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           type: 'fee',
           action: 'create',
           docId: offlineFeeId,
-          payload: offlineFee,
+          payload: offlineFee as unknown as Record<string, unknown>,
         });
         onLocalFeesChange?.((prev) => [offlineFee, ...prev]);
         await onPendingChanged?.();

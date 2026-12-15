@@ -22,6 +22,7 @@ import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
 import { getCategoryLabel, hasPermission } from '../lib/permissions';
 import type { Language, SchoolSettings, UserAccount } from '../types/school';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type WorkspaceTab =
   | 'dashboard'
@@ -272,7 +273,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-4 text-xs shrink-0">
+          <div className="flex items-center gap-3 sm:gap-4 text-xs shrink-0">
+            <PWAInstallButton lang={lang} compact />
             {isOffline && (
               <span className="font-semibold text-amber-700 dark:text-amber-400">
                 Offline ({pendingCount} pending)

@@ -145,7 +145,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastScanRef = useRef<{ token: string; ts: number }>({ token: '', ts: 0 });
-  const recentAcceptedScanRef = useRef>(new Map());
+  const recentAcceptedScanRef = useRef<Map<string, number>>(new Map());
   const processQrTokenRef = useRef<(rawToken: string, source?: 'camera' | 'manual') => Promise<void>>(
     async () => {}
   );
