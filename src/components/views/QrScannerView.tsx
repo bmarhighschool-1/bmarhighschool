@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { enqueueOfflineOperation } from '../../lib/offlineSync';
+import { enqueueOperation } from '../../lib/offlineSync';
 import { pickValidPhone, parsePhoneList } from '../../lib/phone';
 import { hasPermission } from '../../lib/permissions';
 import {
@@ -62,7 +62,8 @@ interface QrScannerViewProps {
   portalToken?: string | null;
   serverVapidPublicKey?: string;
   onPortalSyncSuccess?: () => void | Promise<void>;
-  onPendingChanged: () => void;
+  onPendingChanged: () => void | Promise<void>;
+  onLocalAttendanceChange?: React.Dispatch<React.SetStateAction<AttendanceEvent[]>>;
 }
 
 type SoundPreset = 'chime' | 'bell' | 'melody' | 'click' | 'mute';
@@ -112,7 +113,6 @@ function playTone(type: 'success' | 'error', preset: SoundPreset = 'chime', volu
     } else if (preset === 'click') {
       scheduleNote(1400, 0, 0.08, 'square', vol * 0.55);
     } else {
-      // 'chime'
       scheduleNote(880, 0, 0.14, 'sine', vol);
       scheduleNote(1174.66, 0.11, 0.24, 'sine', vol);
     }
@@ -136,14 +136,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   serverVapidPublicKey,
   onPortalSyncSuccess,
   onPendingChanged,
+  onLocalAttendanceChange,
 }) => {
   const canViewDirectory = hasPermission(user, settings, 'students_view');
   const canManageDevices = hasPermission(user, settings, 'scanner_status');
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
   const t = useT(lang);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastScanRef = useRef<{ token: string; ts: number }>({ token: '', ts: 0 });
-  const recentAcceptedScanRef = useRef<Map<string, number>>(new Map());
+  const recentAcceptedScanRef = useRef>(new Map());
   const processQrTokenRef = useRef<(rawToken: string, source?: 'camera' | 'manual') => Promise<void>>(
     async () => {}
   );
@@ -463,7 +465,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     if (!cleanToken) return;
 
     const nowMs = Date.now();
-    // Instant camera-frame debounce so 30fps loop does not buzz repeatedly while holding same card
     if (
       source === 'camera' &&
       lastScanRef.current.token === cleanToken &&
@@ -489,7 +490,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const windowSec = Math.max(5, Number(settings.duplicateScanWindowSec) || 120);
     const windowMs = windowSec * 1000;
 
-    // Duplicate Scan Protection within Admin-configured window (checks synchronous ref + persisted events)
     const cachedTokenTs = recentAcceptedScanRef.current.get(cleanToken) || 0;
     const cachedPersonTs = recentAcceptedScanRef.current.get(tokenRecord.studentId) || 0;
     const cachedRecentTs = Math.max(cachedTokenTs, cachedPersonTs);
@@ -526,7 +526,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       return;
     }
 
-    // Reserve immediately in synchronous ref to prevent concurrent double-scans before snapshot updates
     recentAcceptedScanRef.current.set(cleanToken, nowMs);
     recentAcceptedScanRef.current.set(tokenRecord.studentId, nowMs);
 
@@ -543,7 +542,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const operationId = `qr_${tokenRecord.studentId}_${scanMode}_${nowMs}`;
     const eventId = operationId;
 
-    // SRS §7.6: Compile latest daily evaluations on Exit for students (never fabricate)
     let exitEvalSummaryBn = '';
     let exitEvalSummaryEn = '';
     if (holderType === 'student' && scanMode === 'Exit') {
@@ -602,7 +600,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           : `Dear Guardian, your child ${tokenRecord.nameEn} exited campus at ${timeLabel}.${exitEvalSummaryEn}`
         : `Staff Alert: ${tokenRecord.nameEn} (${staffRoleLabelEn}) recorded ${scanMode} at ${settings.nameEn} on ${todayStr} ${timeLabel}.`;
 
-    // Build alert targets for Teacher/Staff scans (Head Teacher + designated numbers)
     const staffAlertTargets: { name: string; phone: string }[] = [];
     if (holderType !== 'student') {
       const seenPhones = new Set<string>();
@@ -643,34 +640,41 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         ? pickValidPhone(student?.guardianWhatsapp, student?.guardianPhone)
         : '';
 
-    if (isOffline) {
-      await enqueueOfflineOperation({
-        operationId,
+    const attendancePayload: Omit<AttendanceEvent, 'id'> = {
+      personType: holderType,
+      studentId: tokenRecord.studentId,
+      studentCode: tokenRecord.studentCode,
+      studentNameBn: tokenRecord.nameBn,
+      studentNameEn: tokenRecord.nameEn,
+      className: tokenRecord.className,
+      section: tokenRecord.section,
+      date: todayStr,
+      timeLabel,
+      eventType: scanMode,
+      deviceId: activeDevice?.id || 'offline_device',
+      deviceName: activeDevice?.name || 'Offline Scanner',
+      qrToken: cleanToken,
+      operationId,
+      isLate,
+      isEarlyExit,
+      ownerUid,
+      parentUid,
+      recordedBy: user.uid,
+    };
+
+    if (effectiveOffline && !portalToken) {
+      await enqueueOperation({
         type: 'attendance',
+        action: 'create',
         docId: eventId,
         payload: {
-          personType: holderType,
-          studentId: tokenRecord.studentId,
-          studentCode: tokenRecord.studentCode,
-          studentNameBn: tokenRecord.nameBn,
-          studentNameEn: tokenRecord.nameEn,
-          className: tokenRecord.className,
-          section: tokenRecord.section,
-          date: todayStr,
-          timeLabel,
-          eventType: scanMode,
+          ...attendancePayload,
           deviceId: activeDevice?.id || 'offline_device',
           deviceName: activeDevice?.name || 'Offline Scanner',
-          qrToken: cleanToken,
-          operationId,
-          isLate,
-          isEarlyExit,
-          ownerUid,
-          parentUid,
-          recordedBy: user.uid,
         },
       });
-      onPendingChanged();
+      onLocalAttendanceChange?.((prev) => [{ id: eventId, ...attendancePayload }, ...prev]);
+      await onPendingChanged();
       playTone('success', soundPreset, soundVolume);
       setLastResult({
         ok: true,
@@ -748,25 +752,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       const now = serverTimestamp();
 
       batch.set(doc(db, 'attendance_events', eventId), {
-        personType: holderType,
-        studentId: tokenRecord.studentId,
-        studentCode: tokenRecord.studentCode,
-        studentNameBn: tokenRecord.nameBn,
-        studentNameEn: tokenRecord.nameEn,
-        className: tokenRecord.className,
-        section: tokenRecord.section,
-        date: todayStr,
-        timeLabel,
-        eventType: scanMode,
+        ...attendancePayload,
         deviceId: activeDevice?.id || 'web_scanner',
         deviceName: activeDevice?.name || 'Web Kiosk Scanner',
-        qrToken: cleanToken,
-        operationId,
-        isLate,
-        isEarlyExit,
-        ownerUid,
-        parentUid,
-        recordedBy: user.uid,
         createdAt: now,
       });
 
@@ -994,6 +982,24 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     } catch (err) {
       recentAcceptedScanRef.current.delete(cleanToken);
       recentAcceptedScanRef.current.delete(tokenRecord.studentId);
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'attendance',
+          action: 'create',
+          docId: eventId,
+          payload: attendancePayload,
+        });
+        onLocalAttendanceChange?.((prev) => [{ id: eventId, ...attendancePayload }, ...prev]);
+        await onPendingChanged();
+        playTone('success', soundPreset, soundVolume);
+        setLastResult({
+          ok: true,
+          title: `${tokenRecord.nameBn} — ${scanMode} (Offline Queued)`,
+          detail: `${tokenRecord.className}-${tokenRecord.section} · ${timeLabel}`,
+          photoUrl: tokenRecord.photoUrl,
+        });
+        return;
+      }
       if (portalToken) {
         playTone('error', soundPreset, soundVolume);
         setLastResult({
@@ -1008,7 +1014,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   };
   processQrTokenRef.current = processQrToken;
 
-  // Continuous automatic camera frame loop (No Scan Button needed)
   useEffect(() => {
     if (!cameraActive) return;
     let stream: MediaStream | null = null;
@@ -1099,7 +1104,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             devices = await navigator.mediaDevices.enumerateDevices();
             videoInputs = devices.filter((d) => d.kind === 'videoinput');
           } catch {
-            // permission denied or no camera; fall back to anonymous labels
+            // permission denied or no camera
           }
         }
         videoInputs.forEach((d, idx) => {
@@ -1127,12 +1132,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 productId: number;
               }>
             >;
-            requestDevice: (opts: { filters: unknown[] }) => Promise<{
-              productName?: string;
-              manufacturerName?: string;
-              vendorId: number;
-              productId: number;
-            }>;
           };
         }
       ).usb;
@@ -1372,7 +1371,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Live Camera Kiosk */}
         <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <select
@@ -1400,7 +1398,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             </button>
           </div>
 
-          {/* Scanner Sound & Volume Controls */}
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2">
               {soundPreset === 'mute' || soundVolume === 0 ? (
@@ -1473,7 +1470,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             </div>
           )}
 
-          {/* Manual / Desktop QR Token Verification */}
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
               {t('testScan')}
@@ -1550,7 +1546,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           )}
         </div>
 
-        {/* Right Column: Consolidated Date & Class Attendance Log + Register Device */}
         <div className="lg:col-span-5 space-y-6">
           <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1562,7 +1557,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </span>
             </div>
 
-            {/* Date (default today), Class & Quick Search Filters */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
               <div>
                 <label className="block mb-1 text-[11px] font-medium text-slate-500">
@@ -1614,7 +1608,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </div>
             </div>
 
-            {/* Summary Strip: Total Students + Present + Separate Late & Exit + Absent/Scans */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-[11px]">
               <div className="p-2 rounded-lg bg-slate-100/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
                 <p className="text-slate-500">
@@ -1666,7 +1659,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </div>
             </div>
 
-            {/* Consolidated Single Row Per Person */}
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto text-xs">
               {consolidatedDailyAttendance.map((row) => (
                 <div
@@ -1859,7 +1851,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                     </div>
                   )}
 
-                  {/* USB / Bluetooth HID Keyboard-Wedge Handheld Scanner Detection */}
                   <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
                     <input
                       value={hidProbeValue}
@@ -1947,7 +1938,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         </div>
       </div>
 
-      {/* Consolidated Single-Person Daily QR Scan Logs Modal */}
       {inspectedAttendanceRow && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-2xl w-full max-h-[88vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5 text-xs">
