@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
@@ -10,7 +10,6 @@ import {
   arrayUnion,
   collection,
   doc,
-  documentId,
   getDoc,
   limit,
   onSnapshot,
@@ -21,7 +20,6 @@ import {
   updateDoc,
   where,
   writeBatch,
-  type Query,
 } from 'firebase/firestore';
 import { Bell, MessageCircle, ExternalLink, X } from 'lucide-react';
 import {
@@ -55,13 +53,6 @@ import {
   type PendingOperation,
 } from './lib/offlineSync';
 import { getDefaultTabForUser, hasPermission } from './lib/permissions';
-import {
-  buildFirestoreSchoolSummaryPayload,
-  computeSchoolSummary,
-  isRealFacultyOrStaff,
-  resolveUnifiedSchoolSummary,
-  summaryCountsSignature,
-} from './lib/schoolSummary';
 import { useT } from './i18n/translations';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPortal } from './components/PublicPortal';
@@ -95,7 +86,6 @@ import {
   type ScannerDevice,
   type SchoolMessage,
   type SchoolSettings,
-  type SchoolSummary,
   type StudentFee,
   type StudentPrivateRecord,
   type StudentPublicProfile,
@@ -103,7 +93,7 @@ import {
   type TeacherPublicProfile,
   type UserAccount,
 } from './types/school';
-
+ 
 function SchoolAppContent() {
   const [lang, setLang] = useState<Language>('bn');
   const [darkMode, setDarkMode] = useState(false);
@@ -111,7 +101,7 @@ function SchoolAppContent() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
-
+ 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
@@ -119,23 +109,30 @@ function SchoolAppContent() {
     token: string;
     user: UserAccount;
   } | null>(null);
-
+ 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
-  const [banners, setBanners] = useState<HomeBanner[]>(
-    isFirebaseConfigured ? [] : DEFAULT_DEMO_BANNERS
-  );
-  const [notices, setNotices] = useState<Notice[]>(
-    isFirebaseConfigured ? [] : DEFAULT_DEMO_NOTICES
-  );
+  const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
+  const [notices, setNotices] = useState<Notice[]>(DEFAULT_DEMO_NOTICES);
   const [studentsPublic, setStudentsPublic] = useState<StudentPublicProfile[]>(
-    isFirebaseConfigured ? [] : DEFAULT_DEMO_STUDENTS_PUBLIC
-  );
-  const [teachersPublic, setTeachersPublic] = useState<TeacherPublicProfile[]>(
-    isFirebaseConfigured ? [] : DEFAULT_DEMO_TEACHERS_PUBLIC
-  );
-  const [firestoreSummary, setFirestoreSummary] = useState<SchoolSummary | null>(null);
-  const [portalSummary, setPortalSummary] = useState<SchoolSummary | null>(null);
-
+    DEFAULT_DEMO_STUDENTS_PUBLIC
+  রিবর্তন ২.১ — src/App.tsx (লাইন ১১৮ থেকে ১২১ ডিলিট করে নিচের কোড বসান):
+  const PORTAL_SESSION_STORAGE_KEY = 'bmar_portal_session_v1';
+  const [portalSession, setPortalSession] = useState<{
+    token: string;
+    user: UserAccount;
+  } | null>(() => {
+    try {
+      const raw = window.localStorage.getItem('bmar_portal_session_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { token?: string; user?: UserAccount };
+      if (parsed?.token && parsed?.user?.uid) {
+        return { token: parsed.token, user: parsed.user };
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return null;
+  });
   // Authenticated collections
   const [students, setStudents] = useState<StudentPrivateRecord[]>([]);
   const [teachers, setTeachers] = useState<TeacherPrivateRecord[]>([]);
@@ -156,7 +153,7 @@ function SchoolAppContent() {
   const [guardianMessengerRecords, setGuardianMessengerRecords] = useState<GuardianMessengerRecord[]>([]);
   const [messengerLogs, setMessengerLogs] = useState<MessengerLogItem[]>([]);
   const [messengerSettings, setMessengerSettings] = useState<MessengerSettingsDoc | null>(null);
-
+ 
   const [evalContext, setEvalContext] = useState<{
     subject?: string;
     className?: string;
@@ -164,7 +161,7 @@ function SchoolAppContent() {
     date?: string;
     fromProfile?: boolean;
   }>({});
-
+ 
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -202,24 +199,22 @@ function SchoolAppContent() {
   const [showPushPrompt, setShowPushPrompt] = useState(false);
   const [pushPromptBusy, setPushPromptBusy] = useState(false);
   const pushAutoRegisteredUidRef = useRef<string | null>(null);
-
+ 
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
-
+ 
   const historyReadyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
   const hasUserRef = useRef(false);
   hasUserRef.current = Boolean(activeUser);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const serverPrimarySuperAdminRef = useRef(false);
-  const superAdminConfiguredRef = useRef(true);
-
+ 
   useEffect(() => {
     document.title = 'School Management System';
   }, []);
-
+ 
   // Mobile & browser Back button navigation support
   useEffect(() => {
     const initialState = window.history.state as {
@@ -234,7 +229,7 @@ function SchoolAppContent() {
       );
     }
     historyReadyRef.current = true;
-
+ 
     const handlePopState = (event: PopStateEvent) => {
       const st = event.state as {
         portalView?: 'public' | 'workspace';
@@ -250,11 +245,11 @@ function SchoolAppContent() {
         setMode('public');
       }
     };
-
+ 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
-
+ 
   useEffect(() => {
     if (!historyReadyRef.current) return;
     if (skipHistoryPushRef.current) {
@@ -279,37 +274,35 @@ function SchoolAppContent() {
       window.location.pathname + window.location.search
     );
   }, [mode, activeTab, activeUser]);
-
+ 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
-
+ 
   // Network online/offline listeners + IndexedDB initial hydration
   useEffect(() => {
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-
+ 
     void (async () => {
-      const [cSettings, cBanners, cNotices, cStuPub, cTchPub, cSummary, cPending] = await Promise.all([
+      const [cSettings, cBanners, cNotices, cStuPub, cTchPub, cPending] = await Promise.all([
         getCachedSnapshot<SchoolSettings>('settings'),
         getCachedSnapshot<HomeBanner[]>('banners'),
         getCachedSnapshot<Notice[]>('notices'),
         getCachedSnapshot<StudentPublicProfile[]>('studentsPublic'),
         getCachedSnapshot<TeacherPublicProfile[]>('teachersPublic'),
-        getCachedSnapshot<SchoolSummary>('schoolSummary'),
         listPendingOperations(),
       ]);
       if (cSettings) setSettings(cSettings);
-      if (cBanners) setBanners(cBanners);
-      if (cNotices) setNotices(cNotices);
-      if (cStuPub) setStudentsPublic(cStuPub);
-      if (cTchPub) setTeachersPublic(cTchPub);
-      if (cSummary) setFirestoreSummary(cSummary);
+      if (cBanners && cBanners.length > 0) setBanners(cBanners);
+      if (cNotices && cNotices.length > 0) setNotices(cNotices);
+      if (cStuPub && cStuPub.length > 0) setStudentsPublic(cStuPub);
+      if (cTchPub && cTchPub.length > 0) setTeachersPublic(cTchPub);
       setPendingOps(cPending);
     })();
-
+ 
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -340,24 +333,24 @@ function SchoolAppContent() {
       .catch(() => {
         // offline
       });
-
+ 
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
   }, []);
-
+ 
   const refreshPending = useCallback(async () => {
     const ops = await listPendingOperations();
     setPendingOps(ops.filter((o) => o.status !== 'Synced'));
   }, []);
-
+ 
   const handleSyncNow = useCallback(async () => {
     if (!navigator.onLine || !firebaseUser || !isFirebaseConfigured || !db) return;
     const ops = await listPendingOperations();
     const toSync = ops.filter((o) => o.status === 'Pending' || o.status === 'Failed');
     if (toSync.length === 0) return;
-
+ 
     setSyncing(true);
     try {
       for (const op of toSync) {
@@ -393,13 +386,13 @@ function SchoolAppContent() {
       setSyncing(false);
     }
   }, [firebaseUser, refreshPending]);
-
+ 
   useEffect(() => {
     if (!isOffline && firebaseUser) {
       void handleSyncNow();
     }
   }, [isOffline, firebaseUser, handleSyncNow]);
-
+ 
   // Auth listener & server-verified Super Admin authorization
   useEffect(() => {
     if (!isFirebaseConfigured || !auth || !db) {
@@ -414,13 +407,10 @@ function SchoolAppContent() {
         setMode((prev) => (portalSession ? prev : 'public'));
         return;
       }
-
+ 
       try {
         let serverSession: {
           isSuperAdmin?: boolean;
-          isPrimarySuperAdmin?: boolean;
-          accountStatus?: 'active' | 'disabled';
-          providerId?: string;
           superAdminConfigured?: boolean;
           role?: string;
           firestoreSynced?: boolean;
@@ -436,30 +426,16 @@ function SchoolAppContent() {
         } catch {
           // Offline or API unreachable
         }
-
-        const isServerPrimarySuperAdmin = Boolean(
-          serverSession.isPrimarySuperAdmin ?? serverSession.isSuperAdmin
-        );
+ 
+        const isServerSuperAdmin = Boolean(serverSession.isSuperAdmin && fbUser.emailVerified);
         const superAdminConfigured = serverSession.superAdminConfigured ?? true;
-        serverPrimarySuperAdminRef.current = isServerPrimarySuperAdmin;
-        superAdminConfiguredRef.current = superAdminConfigured;
         if (typeof serverSession.superAdminConfigured === 'boolean') {
           setServerCapabilities((prev) => ({
             ...prev,
             superAdminConfigured: serverSession.superAdminConfigured,
           }));
         }
-
-        const resolvedProviderId =
-          serverSession.providerId ||
-          fbUser.providerData?.[0]?.providerId ||
-          'password';
-        const nowIso = new Date().toISOString();
-        const safePhotoUrl =
-          fbUser.photoURL && /^https?:\/\//i.test(fbUser.photoURL)
-            ? fbUser.photoURL.slice(0, 900)
-            : '';
-
+ 
         const userRef = doc(db, 'users', fbUser.uid);
         let snapExists = false;
         let snapData: UserAccount | null = null;
@@ -472,62 +448,16 @@ function SchoolAppContent() {
         } catch {
           // Firestore may deny read if rules/admin doc not yet bootstrapped on new project
         }
-
+ 
         if (snapExists && snapData) {
-          const isDisabled =
-            !isServerPrimarySuperAdmin &&
-            (snapData.accountStatus === 'disabled' || serverSession.accountStatus === 'disabled');
-          if (isDisabled) {
-            await signOut(auth).catch(() => {});
-            setUserAccount(null);
-            setPortalSession(null);
-            setMode('public');
-            setAuthBannerMsg(
-              'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
-            );
-            return;
-          }
-
-          const inferredAssignmentStatus = isServerPrimarySuperAdmin
-            ? 'linked'
-            : snapData.assignmentStatus ||
-              (snapData.linkedStudentId ||
-              snapData.linkedTeacherId ||
-              (Array.isArray(snapData.linkedStudentIds) && snapData.linkedStudentIds.length > 0)
-                ? 'linked'
-                : 'assigned');
-
-          const account: UserAccount = {
-            ...snapData,
-            isPrimarySuperAdmin: isServerPrimarySuperAdmin,
-            accountStatus: isServerPrimarySuperAdmin
-              ? 'active'
-              : snapData.accountStatus || 'active',
-            assignmentStatus: inferredAssignmentStatus,
-            emailVerified: fbUser.emailVerified,
-            providerId: resolvedProviderId,
-            lastLoginAt: nowIso,
-          };
-
-          if (isServerPrimarySuperAdmin) {
-            const needsPrimarySync =
-              snapData.role !== 'super_admin' ||
-              snapData.accountStatus === 'disabled' ||
-              snapData.emailVerified !== fbUser.emailVerified ||
-              snapData.providerId !== resolvedProviderId;
-            account.role = 'super_admin';
-            let primaryWriteFailed = false;
-            if (needsPrimarySync || !serverSession.firestoreSynced) {
+          const account: UserAccount = { ...snapData };
+          if (isServerSuperAdmin) {
+            if (account.role !== 'super_admin') {
+              account.role = 'super_admin';
               await updateDoc(userRef, {
                 role: 'super_admin',
-                accountStatus: 'active',
-                emailVerified: fbUser.emailVerified,
-                providerId: resolvedProviderId,
-                lastLoginAt: nowIso,
                 updatedAt: serverTimestamp(),
-              }).catch(() => {
-                primaryWriteFailed = true;
-              });
+              }).catch(() => {});
             }
             const adminRef = doc(db, 'admins', fbUser.uid);
             const adminSnap = await getDoc(adminRef).catch(() => null);
@@ -535,94 +465,45 @@ function SchoolAppContent() {
               await setDoc(adminRef, {
                 uid: fbUser.uid,
                 email: fbUser.email || '',
-                role: 'super_admin',
                 createdAt: serverTimestamp(),
-              }).catch(() => {
-                primaryWriteFailed = true;
-              });
+              }).catch(() => {});
             }
-            if (primaryWriteFailed && snapData.role !== 'super_admin' && !serverSession.firestoreSynced) {
-              setAuthBannerMsg(
-                `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) verified via SUPER_ADMIN_EMAIL. Add FIREBASE_SERVICE_ACCOUNT_JSON to Cloudflare Secrets or set users/${fbUser.uid}.role = "super_admin" in Firestore Console to enable Firestore writes.`
-              );
-            }
-          } else {
-            // If SUPER_ADMIN_EMAIL changed and a stale account still had isPrimarySuperAdmin, strip privilege
-            if (superAdminConfigured && snapData.isPrimarySuperAdmin && account.role === 'super_admin') {
-              account.role = 'school_admin';
-            }
-            await updateDoc(userRef, {
-              emailVerified: fbUser.emailVerified,
-              providerId: resolvedProviderId,
-              lastLoginAt: nowIso,
-              updatedAt: serverTimestamp(),
-            }).catch(() => {});
+          } else if (superAdminConfigured && account.role === 'super_admin') {
+            // Ensure only SUPER_ADMIN_EMAIL holds super_admin privilege
+            account.role = 'school_admin';
           }
-
           setUserAccount(account);
           setPortalSession(null);
           setActiveTab(getDefaultTabForUser(account, settingsRef.current));
         } else {
-          if (!isServerPrimarySuperAdmin && serverSession.accountStatus === 'disabled') {
-            await signOut(auth).catch(() => {});
-            setUserAccount(null);
-            setPortalSession(null);
-            setMode('public');
-            setAuthBannerMsg(
-              'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
-            );
-            return;
-          }
-
-          const initialRole = isServerPrimarySuperAdmin ? 'super_admin' : 'student';
-          const initialAssignmentStatus = isServerPrimarySuperAdmin ? 'linked' : 'pending';
+          const initialRole = isServerSuperAdmin ? 'super_admin' : 'student';
           const newAccount: UserAccount = {
             uid: fbUser.uid,
             displayName: fbUser.displayName || fbUser.email || 'School User',
             email: fbUser.email || '',
             role: initialRole,
-            assignmentStatus: initialAssignmentStatus,
-            isPrimarySuperAdmin: isServerPrimarySuperAdmin,
-            accountStatus: 'active',
-            emailVerified: fbUser.emailVerified,
-            providerId: resolvedProviderId,
-            lastLoginAt: nowIso,
-            photoUrl: safePhotoUrl,
+            photoUrl: fbUser.photoURL || '',
           };
           let clientBootstrapError = false;
           try {
-            const clientDocPayload: Record<string, unknown> = {
-              uid: newAccount.uid,
-              displayName: newAccount.displayName,
-              email: newAccount.email,
-              role: newAccount.role,
-              assignmentStatus: initialAssignmentStatus,
-              accountStatus: 'active',
-              emailVerified: newAccount.emailVerified,
-              providerId: resolvedProviderId,
-              lastLoginAt: nowIso,
-              photoUrl: safePhotoUrl,
+            await setDoc(userRef, {
+              ...newAccount,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            };
-            if (!isServerPrimarySuperAdmin) {
-              clientDocPayload.isPrimarySuperAdmin = false;
-            }
-            await setDoc(userRef, clientDocPayload);
-            if (isServerPrimarySuperAdmin) {
+            });
+            if (isServerSuperAdmin) {
               await setDoc(doc(db, 'admins', fbUser.uid), {
                 uid: fbUser.uid,
                 email: newAccount.email,
-                role: 'super_admin',
                 createdAt: serverTimestamp(),
               }).catch(() => {});
             }
           } catch {
             clientBootstrapError = true;
           }
-          if (isServerPrimarySuperAdmin && clientBootstrapError && !serverSession.firestoreSynced) {
+          if (isServerSuperAdmin && clientBootstrapError && !serverSession.firestoreSynced) {
             setAuthBannerMsg(
-              `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) verified via SUPER_ADMIN_EMAIL. Add FIREBASE_SERVICE_ACCOUNT_JSON to Cloudflare Secrets (or create admins/${fbUser.uid} with role "super_admin" in Firestore) to enable Firestore writes.`
+              `Primary Super Admin (${fbUser.email}) verified via SUPER_ADMIN_EMAIL. Add FIREBASE_SERVICE_ACCOUNT_JSON to Cloudflare Secrets (or create admins/${fbUser.uid} in Firestore) to enable Firestore writes.`
             );
           }
           setUserAccount(newAccount);
@@ -637,129 +518,8 @@ function SchoolAppContent() {
     });
     return unsub;
   }, []);
-
-  // Real-time role, accountStatus, and profile-link listener so role changes take effect immediately
-  useEffect(() => {
-    if (!authReady || !firebaseUser || portalSession || !isFirebaseConfigured || !db) return;
-    const unsub = onSnapshot(
-      doc(db, 'users', firebaseUser.uid),
-      (snap) => {
-        if (!snap.exists()) return;
-        const snapData = snap.data() as UserAccount;
-        const effectivePrimary = serverPrimarySuperAdminRef.current;
-
-        if (!effectivePrimary && snapData.accountStatus === 'disabled') {
-          void signOut(auth).catch(() => {});
-          setUserAccount(null);
-          setPortalSession(null);
-          setMode('public');
-          setAuthBannerMsg(
-            'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
-          );
-          return;
-        }
-
-        let effectiveRole = snapData.role || 'student';
-        if (effectivePrimary) {
-          effectiveRole = 'super_admin';
-        } else if (
-          superAdminConfiguredRef.current &&
-          snapData.isPrimarySuperAdmin &&
-          effectiveRole === 'super_admin'
-        ) {
-          effectiveRole = 'school_admin';
-        }
-
-        setUserAccount((prev) => {
-          const nextLinkedIds = Array.isArray(snapData.linkedStudentIds)
-            ? snapData.linkedStudentIds
-            : [];
-          const prevLinkedIds = Array.isArray(prev?.linkedStudentIds)
-            ? prev.linkedStudentIds
-            : [];
-          const nextAccount: UserAccount = {
-            ...(prev || {}),
-            ...snapData,
-            uid: firebaseUser.uid,
-            role: effectiveRole,
-            isPrimarySuperAdmin: effectivePrimary,
-            accountStatus: effectivePrimary ? 'active' : snapData.accountStatus || 'active',
-            linkedStudentIds: nextLinkedIds,
-          };
-          if (
-            prev &&
-            prev.role === nextAccount.role &&
-            prev.accountStatus === nextAccount.accountStatus &&
-            Boolean(prev.isPrimarySuperAdmin) === Boolean(nextAccount.isPrimarySuperAdmin) &&
-            (prev.linkedStudentId || '') === (nextAccount.linkedStudentId || '') &&
-            (prev.linkedTeacherId || '') === (nextAccount.linkedTeacherId || '') &&
-            (prev.userId || '') === (nextAccount.userId || '') &&
-            (prev.assignmentStatus || '') === (nextAccount.assignmentStatus || '') &&
-            (prev.displayName || '') === (nextAccount.displayName || '') &&
-            JSON.stringify(prevLinkedIds) === JSON.stringify(nextLinkedIds)
-          ) {
-            return prev;
-          }
-          return nextAccount;
-        });
-      },
-      (err) => console.warn('User profile listener warning:', err)
-    );
-    return unsub;
-  }, [authReady, firebaseUser, portalSession]);
-
-  // Keep active workspace tab valid whenever a user's role or permission matrix changes
-  useEffect(() => {
-    if (!activeUser || mode !== 'workspace') return;
-    const tabAllowed = (tab: WorkspaceTab): boolean => {
-      switch (tab) {
-        case 'dashboard':
-          return hasPermission(activeUser, settings, 'view_dashboard');
-        case 'students':
-          return (
-            hasPermission(activeUser, settings, 'students_view') ||
-            hasPermission(activeUser, settings, 'students_admission')
-          );
-        case 'teachers':
-          return hasPermission(activeUser, settings, 'teachers_manage');
-        case 'dailyEval':
-          return (
-            hasPermission(activeUser, settings, 'daily_eval') ||
-            hasPermission(activeUser, settings, 'class_attendance')
-          );
-        case 'qrScanner':
-          return (
-            hasPermission(activeUser, settings, 'qr_scan') ||
-            hasPermission(activeUser, settings, 'scanner_status')
-          );
-        case 'exams':
-          return hasPermission(activeUser, settings, 'exams_marks');
-        case 'finance':
-          return (
-            hasPermission(activeUser, settings, 'finance_fees') ||
-            hasPermission(activeUser, settings, 'finance_ledger')
-          );
-        case 'bannersNotices':
-          return hasPermission(activeUser, settings, 'notices_manage');
-        case 'settings':
-          return (
-            hasPermission(activeUser, settings, 'settings_manage') ||
-            hasPermission(activeUser, settings, 'system_settings')
-          );
-        case 'library':
-          return hasPermission(activeUser, settings, 'library_access');
-        case 'myPortal':
-          return true;
-        default:
-          return false;
-      }
-    };
-    if (!tabAllowed(activeTab)) {
-      setActiveTab(getDefaultTabForUser(activeUser, settings));
-    }
-  }, [activeUser, settings, activeTab, mode]);
-
-  // Public collections listeners (zero PII, non-truncated central counts)
+ 
+  // Public collections listeners (zero PII)
   useEffect(() => {
     if (!isFirebaseConfigured || !db) return;
     const unsubSettings = onSnapshot(
@@ -773,74 +533,65 @@ function SchoolAppContent() {
       },
       (err) => console.warn('Public settings listener warning:', err)
     );
-
-    const unsubSummary = onSnapshot(
-      doc(db, 'school_summary', 'main'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as SchoolSummary;
-          setFirestoreSummary(data);
-          void cacheCoreSchoolData({ schoolSummary: data });
-        } else {
-          setFirestoreSummary(null);
-        }
-      },
-      (err) => console.warn('Public school_summary listener warning:', err)
-    );
-
+ 
     const unsubBanners = onSnapshot(
-      query(collection(db, 'home_banners'), limit(100)),
+      query(collection(db, 'home_banners'), limit(20)),
       (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HomeBanner);
-        setBanners(list);
-        void cacheCoreSchoolData({ banners: list });
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HomeBanner);
+          setBanners(list);
+          void cacheCoreSchoolData({ banners: list });
+        }
       },
       (err) => console.warn('Public banners listener warning:', err)
     );
-
+ 
     const unsubStuPub = onSnapshot(
-      query(collection(db, 'student_public_profiles'), limit(5000)),
+      query(collection(db, 'student_public_profiles'), limit(50)),
       (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPublicProfile);
-        setStudentsPublic(list);
-        void cacheCoreSchoolData({ studentsPublic: list });
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPublicProfile);
+          setStudentsPublic(list);
+          void cacheCoreSchoolData({ studentsPublic: list });
+        }
       },
       (err) => console.warn('Public students listener warning:', err)
     );
-
+ 
     const unsubTchPub = onSnapshot(
-      query(collection(db, 'teacher_public_profiles'), limit(5000)),
+      query(collection(db, 'teacher_public_profiles'), limit(50)),
       (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPublicProfile);
-        setTeachersPublic(list);
-        void cacheCoreSchoolData({ teachersPublic: list });
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPublicProfile);
+          setTeachersPublic(list);
+          void cacheCoreSchoolData({ teachersPublic: list });
+        }
       },
       (err) => console.warn('Public teachers listener warning:', err)
     );
-
+ 
     const unsubPubLib = onSnapshot(
       query(
         collection(db, 'library_books'),
         where('published', '==', true),
         where('visibility', '==', 'Public'),
-        limit(200)
+        limit(40)
       ),
       (snap) => {
         setPublicLibraryBooks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook));
       },
       (err) => console.warn('Public library listener warning:', err)
     );
-
+ 
     return () => {
       unsubSettings();
-      unsubSummary();
       unsubBanners();
       unsubStuPub();
       unsubTchPub();
       unsubPubLib();
     };
   }, []);
-
+ 
   // Notices listener (respects audience rules)
   useEffect(() => {
     if (portalSession || !isFirebaseConfigured || !db) return;
@@ -849,88 +600,42 @@ function SchoolAppContent() {
       role &&
       !['student', 'parent', 'scanner'].includes(role);
     const noticesQ = isStaff
-      ? query(collection(db, 'notices'), limit(500))
+      ? query(collection(db, 'notices'), limit(50))
       : userAccount && role !== 'scanner'
         ? query(
             collection(db, 'notices'),
             where('audience', 'in', ['All', 'Students', 'Guardians']),
-            limit(300)
+            limit(50)
           )
-        : query(collection(db, 'notices'), where('audience', '==', 'All'), limit(200));
-
+        : query(collection(db, 'notices'), where('audience', '==', 'All'), limit(30));
+ 
     const unsub = onSnapshot(
       noticesQ,
       (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Notice);
-        setNotices(list);
-        void cacheCoreSchoolData({ notices: list });
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Notice);
+          setNotices(list);
+          void cacheCoreSchoolData({ notices: list });
+        }
       },
       (err) => console.warn('Notices listener warning:', err)
     );
     return unsub;
   }, [userAccount, portalSession]);
-
+ 
   // Role-gated authenticated listeners
-  const activeLinkedStudentIdsKey = JSON.stringify(
-    Array.isArray(userAccount?.linkedStudentIds) ? userAccount.linkedStudentIds : []
-  );
-
   useEffect(() => {
     if (!authReady || !firebaseUser || !userAccount || portalSession || !isFirebaseConfigured || !db) return;
-
+ 
     const uid = firebaseUser.uid;
     const role = userAccount.role;
     const unsubs: (() => void)[] = [];
-
-    const chunkArray = <T,>(arr: T[], size: number): T[][] => {
-      const out: T[][] = [];
-      for (let i = 0; i < arr.length; i += size) {
-        out.push(arr.slice(i, i + size));
-      }
-      return out;
-    };
-
-    const subscribeMergedQueries = <T extends { id: string }>(
-      queriesList: Query[],
-      onData: (rows: T[]) => void,
-      pathLabel: string
-    ) => {
-      if (queriesList.length === 1) {
-        unsubs.push(
-          onSnapshot(
-            queriesList[0],
-            (s) => onData(s.docs.map((d) => ({ id: d.id, ...d.data() }) as T)),
-            (e) => handleFirestoreError(e, OperationType.LIST, pathLabel)
-          )
-        );
-        return;
-      }
-      const buckets = new Map<number, Map<string, T>>();
-      queriesList.forEach((qItem, idx) => {
-        unsubs.push(
-          onSnapshot(
-            qItem,
-            (s) => {
-              const bucket = new Map<string, T>();
-              s.docs.forEach((d) => {
-                bucket.set(d.id, { id: d.id, ...d.data() } as T);
-              });
-              buckets.set(idx, bucket);
-              const combined = new Map<string, T>();
-              buckets.forEach((b) => b.forEach((val, key) => combined.set(key, val)));
-              onData(Array.from(combined.values()));
-            },
-            (e) => handleFirestoreError(e, OperationType.LIST, pathLabel)
-          )
-        );
-      });
-    };
-
+ 
     // Dedicated Scanner Device account: QR scan + device status + attendance only (zero student/teacher PII)
     if (role === 'scanner') {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'qr_tokens'), limit(5000)),
+          query(collection(db, 'qr_tokens'), limit(80)),
           (s) => {
             const list = s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken);
             setQrTokens(list);
@@ -939,12 +644,12 @@ function SchoolAppContent() {
           (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         ),
         onSnapshot(
-          query(collection(db, 'scanner_devices'), limit(100)),
+          query(collection(db, 'scanner_devices'), limit(20)),
           (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
         ),
         onSnapshot(
-          query(collection(db, 'attendance_events'), limit(2000)),
+          query(collection(db, 'attendance_events'), limit(120)),
           (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
         )
@@ -953,128 +658,88 @@ function SchoolAppContent() {
         unsubs.forEach((fn) => fn());
       };
     }
-
+ 
     const isAdmin = role === 'super_admin' || role === 'school_admin';
     const isHead = isAdmin || role === 'head_teacher';
     const isTeacher = isHead || role === 'teacher';
     const isAccountant = isHead || role === 'accountant';
-    const isStaff = isTeacher || isAccountant || role === 'receptionist' || role === 'staff';
+    const isStaff = isTeacher || isAccountant || role === 'receptionist';
     const isParent = role === 'parent';
     const ownershipField = isParent ? 'parentUid' : 'ownerUid';
-
-    const linkedChildIds = Array.from(
-      new Set(
-        [
-          userAccount.linkedStudentId || '',
-          ...(Array.isArray(userAccount.linkedStudentIds) ? userAccount.linkedStudentIds : []),
-        ]
-          .map((v) => String(v || '').trim())
-          .filter((v) => /^[a-zA-Z0-9_-]{1,128}$/.test(v))
-      )
-    ).slice(0, 30);
-
-    const linkedChildChunks = chunkArray(linkedChildIds, 10);
-
+ 
     // Students
-    if (isStaff) {
-      subscribeMergedQueries<StudentPrivateRecord>(
-        [query(collection(db, 'students'), limit(5000))],
-        setStudents,
-        'students'
-      );
-    } else {
-      const stuQueries: Query[] = [
-        query(collection(db, 'students'), where(ownershipField, '==', uid), limit(50)),
-        ...linkedChildChunks.map((chunk) =>
-          query(collection(db, 'students'), where(documentId(), 'in', chunk))
-        ),
-      ];
-      subscribeMergedQueries<StudentPrivateRecord>(stuQueries, setStudents, 'students');
-    }
-
+    const stuQ = isStaff
+      ? query(collection(db, 'students'), limit(250))
+      : query(collection(db, 'students'), where(ownershipField, '==', uid), limit(15));
+    unsubs.push(
+      onSnapshot(
+        stuQ,
+        (s) => setStudents(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPrivateRecord)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'students')
+      )
+    );
+ 
     // Attendance
-    if (isStaff) {
-      subscribeMergedQueries<AttendanceEvent>(
-        [query(collection(db, 'attendance_events'), limit(5000))],
-        setAttendance,
-        'attendance_events'
-      );
-    } else {
-      const attQueries: Query[] = [
-        query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(500)),
-        ...linkedChildChunks.map((chunk) =>
-          query(collection(db, 'attendance_events'), where('studentId', 'in', chunk), limit(500))
-        ),
-      ];
-      subscribeMergedQueries<AttendanceEvent>(attQueries, setAttendance, 'attendance_events');
-    }
-
+    const attQ = isStaff
+      ? query(collection(db, 'attendance_events'), limit(250))
+      : query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(50));
+    unsubs.push(
+      onSnapshot(
+        attQ,
+        (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
+      )
+    );
+ 
     // Daily Evaluations
-    if (isStaff) {
-      subscribeMergedQueries<DailyEvaluation>(
-        [query(collection(db, 'daily_evaluations'), limit(5000))],
-        setEvaluations,
-        'daily_evaluations'
-      );
-    } else {
-      const evalQueries: Query[] = [
-        query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(500)),
-        ...linkedChildChunks.map((chunk) =>
-          query(collection(db, 'daily_evaluations'), where('studentId', 'in', chunk), limit(500))
-        ),
-      ];
-      subscribeMergedQueries<DailyEvaluation>(evalQueries, setEvaluations, 'daily_evaluations');
-    }
-
+    const evalQ = isStaff
+      ? query(collection(db, 'daily_evaluations'), limit(250))
+      : query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(50));
+    unsubs.push(
+      onSnapshot(
+        evalQ,
+        (s) => setEvaluations(s.docs.map((d) => ({ id: d.id, ...d.data() }) as DailyEvaluation)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'daily_evaluations')
+      )
+    );
+ 
     // Exam Marks
-    if (isTeacher) {
-      subscribeMergedQueries<ExamMark>(
-        [query(collection(db, 'exam_marks'), limit(5000))],
-        setExamMarks,
-        'exam_marks'
-      );
-    } else {
-      const marksQueries: Query[] = [
-        query(
+    const marksQ = isTeacher
+      ? query(collection(db, 'exam_marks'), limit(80))
+      : query(
           collection(db, 'exam_marks'),
           where('published', '==', true),
           where(ownershipField, '==', uid),
-          limit(500)
-        ),
-        ...linkedChildChunks.map((chunk) =>
-          query(
-            collection(db, 'exam_marks'),
-            where('published', '==', true),
-            where('studentId', 'in', chunk),
-            limit(500)
-          )
-        ),
-      ];
-      subscribeMergedQueries<ExamMark>(marksQueries, setExamMarks, 'exam_marks');
-    }
-
+          limit(50)
+        );
+    unsubs.push(
+      onSnapshot(
+        marksQ,
+        (s) => setExamMarks(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ExamMark)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'exam_marks')
+      )
+    );
+ 
     // Fees
-    if (isAccountant || role === 'receptionist') {
-      subscribeMergedQueries<StudentFee>(
-        [query(collection(db, 'student_fees'), limit(5000))],
-        setFees,
-        'student_fees'
+    if (isAccountant || role === 'receptionist' || !isStaff) {
+      const feesQ =
+        isAccountant || role === 'receptionist'
+          ? query(collection(db, 'student_fees'), limit(80))
+          : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(50));
+      unsubs.push(
+        onSnapshot(
+          feesQ,
+          (s) => setFees(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentFee)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'student_fees')
+        )
       );
-    } else if (!isStaff) {
-      const feeQueries: Query[] = [
-        query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(500)),
-        ...linkedChildChunks.map((chunk) =>
-          query(collection(db, 'student_fees'), where('studentId', 'in', chunk), limit(500))
-        ),
-      ];
-      subscribeMergedQueries<StudentFee>(feeQueries, setFees, 'student_fees');
     }
-
-    // QR tokens, Scanners & Notification queue
+ 
+    // QR tokens (Staff see all; linked student/teacher owner sees own)
     if (isStaff) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'qr_tokens'), limit(5000)),
+          query(collection(db, 'qr_tokens'), limit(80)),
           (s) => {
             const list = s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken);
             setQrTokens(list);
@@ -1083,12 +748,12 @@ function SchoolAppContent() {
           (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         ),
         onSnapshot(
-          query(collection(db, 'scanner_devices'), limit(100)),
+          query(collection(db, 'scanner_devices'), limit(20)),
           (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
         ),
         onSnapshot(
-          query(collection(db, 'notification_queue'), limit(1000)),
+          query(collection(db, 'notification_queue'), limit(80)),
           (s) =>
             setNotifications(
               s.docs.map((d) => ({ id: d.id, ...d.data() }) as NotificationQueueItem)
@@ -1099,44 +764,24 @@ function SchoolAppContent() {
     } else if (!isParent) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(20)),
+          query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(10)),
           (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
-        ),
-        onSnapshot(
-          query(collection(db, 'notification_queue'), where('ownerUid', '==', uid), limit(200)),
-          (s) =>
-            setNotifications(
-              s.docs.map((d) => ({ id: d.id, ...d.data() }) as NotificationQueueItem)
-            ),
-          (e) => handleFirestoreError(e, OperationType.LIST, 'notification_queue')
         )
       );
-    } else {
-      const parentNotifQueries: Query[] = [
-        query(collection(db, 'notification_queue'), where('parentUid', '==', uid), limit(200)),
-        ...linkedChildChunks.map((chunk) =>
-          query(collection(db, 'notification_queue'), where('studentId', 'in', chunk), limit(200))
-        ),
-      ];
-      subscribeMergedQueries<NotificationQueueItem>(
-        parentNotifQueries,
-        setNotifications,
-        'notification_queue'
-      );
     }
-
-    // Teachers (Head/Admin see all; other staff see own linked teacher record; dashboard uses central schoolSummary)
+ 
+    // Teachers (Head/Admin see all; other staff see own linked teacher record)
     if (isHead) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'teachers'), limit(5000)),
+          query(collection(db, 'teachers'), limit(80)),
           (s) =>
             setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
         ),
         onSnapshot(
-          query(collection(db, 'audit_logs'), limit(300)),
+          query(collection(db, 'audit_logs'), limit(100)),
           (s) => setAuditLogs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'audit_logs')
         )
@@ -1144,71 +789,150 @@ function SchoolAppContent() {
     } else if (isStaff) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'teachers'), where('ownerUid', '==', uid), limit(10)),
+          query(collection(db, 'teachers'), where('ownerUid', '==', uid), limit(5)),
           (s) =>
             setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
         )
       );
     }
-
+ 
     // Messages listener
     if (isHead) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(400)),
+          query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(150)),
           (s) => setMessages(s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
         )
       );
     } else {
-      const msgQueries: Query[] = [
-        query(collection(db, 'messages'), where('recipientUid', '==', uid), limit(200)),
-        query(collection(db, 'messages'), where('senderUid', '==', uid), limit(200)),
-      ];
+      const msgMap = new Map<string, Map<string, SchoolMessage>>();
+      const mergeMsgs = (bucket: string, snapDocs: SchoolMessage[]) => {
+        const b = new Map<string, SchoolMessage>();
+        snapDocs.forEach((m) => b.set(m.id, m));
+        msgMap.set(bucket, b);
+        const combined = new Map<string, SchoolMessage>();
+        msgMap.forEach((m) => m.forEach((v, k) => combined.set(k, v)));
+        setMessages(Array.from(combined.values()));
+      };
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'messages'), where('recipientUid', '==', uid), limit(30)),
+          (s) => mergeMsgs('rec', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+        ),
+        onSnapshot(
+          query(collection(db, 'messages'), where('senderUid', '==', uid), limit(30)),
+          (s) => mergeMsgs('snd', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+        )
+      );
       if (isStaff) {
-        msgQueries.push(
-          query(collection(db, 'messages'), where('recipientType', '==', 'all_staff'), limit(150))
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'messages'), where('recipientType', '==', 'all_staff'), limit(30)),
+            (s) => mergeMsgs('all', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+          )
         );
-      } else {
-        linkedChildChunks.forEach((chunk) => {
-          msgQueries.push(
-            query(collection(db, 'messages'), where('recipientId', 'in', chunk), limit(150))
-          );
-        });
+      } else if (userAccount.linkedStudentId) {
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, 'messages'),
+              where('recipientId', '==', userAccount.linkedStudentId),
+              limit(30)
+            ),
+            (s) => mergeMsgs('stu', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+          )
+        );
       }
-      subscribeMergedQueries<SchoolMessage>(msgQueries, setMessages, 'messages');
     }
-
+ 
     if (isAccountant) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'finance_ledger'), limit(5000)),
+          query(collection(db, 'finance_ledger'), limit(80)),
           (s) =>
             setLedger(s.docs.map((d) => ({ id: d.id, ...d.data() }) as FinanceLedgerEntry)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'finance_ledger')
         )
       );
     }
-
-    if (isHead) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'users'), limit(5000)),
-          (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
-          (e) => handleFirestoreError(e, OperationType.LIST, 'users')
-        )
-      );
+ 
+    if (isAdmin) {
+      let cancelled = false;
+      let usersUnsubscribe: (() => void) | null = null;
+ 
+      const listenToUsers = () => {
+        if (cancelled || usersUnsubscribe) return;
+        // The registry is synced by the Primary Super Admin; show every registered user.
+        usersUnsubscribe = onSnapshot(
+          collection(db, 'users'),
+          (snapshot) => {
+            const allUsers = snapshot.docs.map((item) => ({
+              ...item.data(),
+              uid: String(item.data().uid || item.id),
+            }) as UserAccount);
+            setUsersList(allUsers);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'users')
+        );
+      };
+ 
+      const syncFirebaseAuthUsers = async () => {
+        // Only the Primary Super Admin may enumerate Firebase Authentication accounts.
+        if (userAccount.role !== 'super_admin') {
+          listenToUsers();
+          return;
+        }
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const response = await fetch('/api/admin/firebase-users', {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${idToken}` },
+            cache: 'no-store',
+          });
+          const result = (await response.json().catch(() => ({}))) as {
+            ok?: boolean;
+            count?: number;
+            error?: string;
+          };
+          if (!response.ok || !result.ok) {
+            throw new Error(result.error || 'Firebase Authentication User list could not be synchronized.');
+          }
+          if (!cancelled) listenToUsers();
+        } catch (error) {
+          if (!cancelled) {
+            console.error('Firebase Auth directory sync failed:', error);
+            setAuthBannerMsg(
+              error instanceof Error
+                ? `Firebase User তালিকা লোড হয়নি: ${error.message}`
+                : 'Firebase User তালিকা লোড হয়নি। Cloudflare Secret ও permissions পরীক্ষা করুন।'
+            );
+            // Still show registry entries already present in Firestore.
+            listenToUsers();
+          }
+        }
+      };
+ 
+      void syncFirebaseAuthUsers();
+      unsubs.push(() => {
+        cancelled = true;
+        if (usersUnsubscribe) usersUnsubscribe();
+      });
     }
-
+ 
     // Library Books
     const libQ = isStaff
-      ? query(collection(db, 'library_books'), limit(500))
+      ? query(collection(db, 'library_books'), limit(80))
       : query(
           collection(db, 'library_books'),
           where('published', '==', true),
           where('visibility', 'in', ['Public', 'All', 'Students', 'Specific_Class']),
-          limit(300)
+          limit(60)
         );
     unsubs.push(
       onSnapshot(
@@ -1217,11 +941,11 @@ function SchoolAppContent() {
         (e) => handleFirestoreError(e, OperationType.LIST, 'library_books')
       )
     );
-
+ 
     if (isStaff) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'guardian_messenger'), limit(500)),
+          query(collection(db, 'guardian_messenger'), limit(150)),
           (s) =>
             setGuardianMessengerRecords(
               s.docs.map((d) => ({ id: d.id, ...d.data() }) as GuardianMessengerRecord)
@@ -1229,7 +953,7 @@ function SchoolAppContent() {
           (e) => handleFirestoreError(e, OperationType.LIST, 'guardian_messenger')
         ),
         onSnapshot(
-          query(collection(db, 'messenger_logs'), orderBy('createdAt', 'desc'), limit(300)),
+          query(collection(db, 'messenger_logs'), orderBy('createdAt', 'desc'), limit(120)),
           (s) =>
             setMessengerLogs(
               s.docs.map((d) => ({ id: d.id, ...d.data() }) as MessengerLogItem)
@@ -1249,128 +973,12 @@ function SchoolAppContent() {
         )
       );
     }
-
+ 
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [
-    authReady,
-    firebaseUser,
-    userAccount?.uid,
-    userAccount?.role,
-    userAccount?.linkedStudentId,
-    activeLinkedStudentIdsKey,
-    portalSession,
-  ]);
-
-  const activeRole = activeUser?.role || '';
-  const isStaffActive = Boolean(
-    activeUser && !['student', 'parent', 'scanner'].includes(activeRole)
-  );
-  const isHeadActive = Boolean(
-    activeUser && ['super_admin', 'school_admin', 'head_teacher'].includes(activeRole)
-  );
-
-  const unifiedSummary = useMemo(() => {
-    const centralDoc = portalSession ? portalSummary || firestoreSummary : firestoreSummary;
-    const hasFullStudents = portalSession
-      ? Boolean(
-          activeUser &&
-            (hasPermission(activeUser, settings, 'students_view') ||
-              hasPermission(activeUser, settings, 'daily_eval') ||
-              hasPermission(activeUser, settings, 'class_attendance') ||
-              hasPermission(activeUser, settings, 'finance_fees') ||
-              hasPermission(activeUser, settings, 'exams_marks'))
-        )
-      : isStaffActive;
-    const hasFullTeachers = portalSession
-      ? Boolean(activeUser && hasPermission(activeUser, settings, 'teachers_manage'))
-      : isHeadActive;
-    return resolveUnifiedSchoolSummary({
-      centralDoc,
-      settings,
-      hasFullStudents,
-      students,
-      studentsPublic,
-      hasFullTeachers,
-      teachers,
-      teachersPublic,
-      notices,
-      banners,
-      hasFullAttendance: isStaffActive,
-      attendance,
-      hasFullEvaluations: isStaffActive,
-      evaluations,
-    });
-  }, [
-    portalSession,
-    portalSummary,
-    firestoreSummary,
-    activeUser,
-    settings,
-    isStaffActive,
-    isHeadActive,
-    students,
-    studentsPublic,
-    teachers,
-    teachersPublic,
-    notices,
-    banners,
-    attendance,
-    evaluations,
-  ]);
-
-  // Keep central Firestore school_summary/main synchronized whenever live staff data changes
-  useEffect(() => {
-    if (!firebaseUser || !userAccount || portalSession || isOffline || !isFirebaseConfigured || !db) return;
-    const role = userAccount.role;
-    const isAdmin = role === 'super_admin' || role === 'school_admin';
-    const isHead = isAdmin || role === 'head_teacher';
-    const isStaff =
-      isHead || ['teacher', 'accountant', 'receptionist', 'staff'].includes(role);
-    if (!isStaff) return;
-
-    const timer = window.setTimeout(() => {
-      const candidate = computeSchoolSummary({
-        settings,
-        students,
-        teachers: isHead ? teachers : teachersPublic,
-        notices,
-        banners,
-        attendance,
-        evaluations,
-      });
-      if (!isHead && firestoreSummary && teachersPublic.length === 0) {
-        candidate.totalTeachers = firestoreSummary.totalTeachers;
-      }
-      if (summaryCountsSignature(candidate) === summaryCountsSignature(firestoreSummary)) {
-        return;
-      }
-      void setDoc(
-        doc(db, 'school_summary', 'main'),
-        buildFirestoreSchoolSummaryPayload(candidate, firebaseUser.uid, serverTimestamp())
-      ).catch(() => {
-        // Non-blocking background sync
-      });
-    }, 1800);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    firebaseUser,
-    userAccount,
-    portalSession,
-    isOffline,
-    settings,
-    students,
-    teachers,
-    teachersPublic,
-    notices,
-    banners,
-    attendance,
-    evaluations,
-    firestoreSummary,
-  ]);
-
+  }, [authReady, firebaseUser, userAccount, portalSession]);
+ 
   // Staff/Admin: Sync school snapshot to server for ID+Password portal logins & flush pending credential writes
   useEffect(() => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
@@ -1379,9 +987,9 @@ function SchoolAppContent() {
     const isHead = isAdmin || role === 'head_teacher';
     const isTeacher = isHead || role === 'teacher';
     const isAccountant = isHead || role === 'accountant';
-    const isStaff = isTeacher || isAccountant || role === 'receptionist' || role === 'staff';
+    const isStaff = isTeacher || isAccountant || role === 'receptionist';
     if (!isStaff) return;
-
+ 
     const timer = window.setTimeout(async () => {
       try {
         const idToken = await firebaseUser.getIdToken().catch(() => null);
@@ -1394,7 +1002,6 @@ function SchoolAppContent() {
           },
           body: JSON.stringify({
             settings,
-            schoolSummary: unifiedSummary,
             banners: isHead ? banners : undefined,
             notices,
             students,
@@ -1415,7 +1022,7 @@ function SchoolAppContent() {
         // ignore network hiccup
       }
     }, 1500);
-
+ 
     return () => window.clearTimeout(timer);
   }, [
     firebaseUser,
@@ -1423,7 +1030,6 @@ function SchoolAppContent() {
     portalSession,
     isOffline,
     settings,
-    unifiedSummary,
     banners,
     notices,
     students,
@@ -1439,11 +1045,11 @@ function SchoolAppContent() {
     notifications,
     libraryBooks,
   ]);
-
+ 
   const flushPortalPending = useCallback(async () => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
     if (['student', 'parent', 'scanner'].includes(userAccount.role)) return;
-
+ 
     const cleanFields = (raw: Record<string, unknown>) => {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(raw)) {
@@ -1451,7 +1057,7 @@ function SchoolAppContent() {
       }
       return out;
     };
-
+ 
     try {
       const idToken = await firebaseUser.getIdToken().catch(() => null);
       if (!idToken) return;
@@ -1469,19 +1075,19 @@ function SchoolAppContent() {
       };
       const items = data.items || [];
       if (items.length === 0) return;
-
+ 
       const ackIds: string[] = [];
       for (const item of items) {
         try {
           const batch = writeBatch(db);
           const now = serverTimestamp();
           const payload = cleanFields(item.payload || {});
-
+ 
           const cleanBase = { ...payload };
           delete cleanBase.id;
           delete cleanBase.createdAt;
           delete cleanBase.updatedAt;
-
+ 
           const upsertDoc = async (
             colName: string,
             docId: string,
@@ -1508,7 +1114,7 @@ function SchoolAppContent() {
             }
             batch.set(ref, dataToWrite, { merge: true });
           };
-
+ 
           if (item.kind === 'evaluation') {
             const evalRef = doc(db, 'daily_evaluations', item.docId);
             const existingSnap = await getDoc(evalRef).catch(() => null);
@@ -1689,11 +1295,11 @@ function SchoolAppContent() {
       // ignore
     }
   }, [firebaseUser, userAccount, portalSession, isOffline]);
-
+ 
   useEffect(() => {
     void flushPortalPending();
   }, [flushPortalPending]);
-
+ 
   const fetchPortalData = useCallback(async (token: string) => {
     const resp = await fetch('/api/portal/data', {
       cache: 'no-store',
@@ -1702,7 +1308,6 @@ function SchoolAppContent() {
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
       settings?: SchoolSettings | null;
-      schoolSummary?: SchoolSummary | null;
       students?: StudentPrivateRecord[];
       teachers?: TeacherPrivateRecord[];
       peerTeachers?: TeacherPrivateRecord[];
@@ -1720,7 +1325,6 @@ function SchoolAppContent() {
       libraryBooks?: LibraryBook[];
     };
     if (data.settings) setSettings(data.settings);
-    if (data.schoolSummary) setPortalSummary(data.schoolSummary);
     if (Array.isArray(data.students)) setStudents(data.students);
     if (Array.isArray(data.teachers)) setTeachers(data.teachers);
     if (Array.isArray(data.peerTeachers)) setPeerTeachers(data.peerTeachers);
@@ -1731,14 +1335,14 @@ function SchoolAppContent() {
     if (Array.isArray(data.examMarks)) setExamMarks(data.examMarks);
     if (Array.isArray(data.fees)) setFees(data.fees);
     if (Array.isArray(data.ledger)) setLedger(data.ledger);
-    if (Array.isArray(data.banners)) setBanners(data.banners);
-    if (Array.isArray(data.notices)) setNotices(data.notices);
+    if (Array.isArray(data.banners) && data.banners.length > 0) setBanners(data.banners);
+    if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
     if (Array.isArray(data.messages)) setMessages(data.messages);
     if (Array.isArray(data.notifications)) setNotifications(data.notifications);
     if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
     return data;
   }, []);
-
+ 
   const handleCredentialLogin = async (
     identifier: string,
     password: string
@@ -1765,47 +1369,6 @@ function SchoolAppContent() {
         setMode('workspace');
         return null;
       }
-      const isUsernameAlias =
-        cleanId.includes('@') && !cleanId.split('@')[1]?.includes('.');
-
-      if (isUsernameAlias) {
-        if (!isFirebaseConfigured || !auth) {
-          return lang === 'bn'
-            ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages-এ Firebase যুক্ত করুন।'
-            : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
-        }
-        const unameResp = await fetch('/api/auth/username-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: cleanId, password }),
-        });
-        const unameData = (await unameResp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          firebaseEmail?: string;
-          error?: string;
-        };
-        if (!unameResp.ok || !unameData.firebaseEmail) {
-          return (
-            unameData.error ||
-            (lang === 'bn'
-              ? 'ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।'
-              : 'Invalid username or password.')
-          );
-        }
-        try {
-          await signInWithEmailAndPassword(auth, unameData.firebaseEmail, password);
-          setPortalSession(null);
-          setMode('workspace');
-          return null;
-        } catch (fbErr) {
-          return fbErr instanceof Error
-            ? fbErr.message
-            : lang === 'bn'
-              ? 'Firebase লগইন ব্যর্থ হয়েছে।'
-              : 'Firebase sign-in failed.';
-        }
-      }
-
       const { email: normalizedFirebaseEmail } = normalizePortalIdentifierToEmail(cleanId);
       if (normalizedFirebaseEmail) {
         if (!isFirebaseConfigured || !auth) {
@@ -1859,7 +1422,7 @@ function SchoolAppContent() {
         : 'Unable to reach portal login service.';
     }
   };
-
+ 
   const handleGoogleSignIn = async (): Promise<string | null> => {
     if (!navigator.onLine) {
       return t('noInternetLogin');
@@ -1892,12 +1455,11 @@ function SchoolAppContent() {
           : 'Google Sign-In failed.';
     }
   };
-
+ 
   const handleSignOut = async () => {
     setAuthBannerMsg(null);
     if (portalSession) {
       setPortalSession(null);
-      setPortalSummary(null);
       setStudents([]);
       setTeachers([]);
       setPeerTeachers([]);
@@ -1917,7 +1479,6 @@ function SchoolAppContent() {
       setMode('public');
       return;
     }
-    setPortalSummary(null);
     setLibraryBooks([]);
     setGuardianMessengerRecords([]);
     setMessengerLogs([]);
@@ -1927,7 +1488,7 @@ function SchoolAppContent() {
     }
     setMode('public');
   };
-
+ 
   const handleSeedDemo = async () => {
     if (!userAccount || !isFirebaseConfigured || !db) return;
     setSeeding(true);
@@ -1937,7 +1498,7 @@ function SchoolAppContent() {
       setSeeding(false);
     }
   };
-
+ 
   const handleStartDailyEval = (
     subject?: string,
     classSection?: string,
@@ -1954,17 +1515,17 @@ function SchoolAppContent() {
     setEvalContext({ subject, className, section, date, fromProfile });
     setActiveTab('dailyEval');
   };
-
+ 
   const isHeadOrAdmin = Boolean(
     activeUser && ['super_admin', 'school_admin', 'head_teacher'].includes(activeUser.role)
   );
-
+ 
   const fallbackPeerTeachers: TeacherPrivateRecord[] =
     peerTeachers.length > 0
-      ? peerTeachers.filter(isRealFacultyOrStaff)
+      ? peerTeachers
       : isHeadOrAdmin
-        ? teachers.filter(isRealFacultyOrStaff)
-        : teachersPublic.filter(isRealFacultyOrStaff).map((tp) => ({
+        ? teachers
+        : teachersPublic.map((tp) => ({
             id: tp.id,
             teacherCode: tp.teacherCode,
             roleType: tp.roleType || 'teacher',
@@ -1976,7 +1537,7 @@ function SchoolAppContent() {
             phone: '',
             status: tp.status,
           }));
-
+ 
   useEffect(() => {
     if (mode !== 'workspace' || !activeUser) {
       setShowPushPrompt(false);
@@ -1993,7 +1554,7 @@ function SchoolAppContent() {
     ) {
       return;
     }
-
+ 
     if (Notification.permission === 'granted') {
       setShowPushPrompt(false);
       if (pushAutoRegisteredUidRef.current !== activeUser.uid) {
@@ -2008,12 +1569,12 @@ function SchoolAppContent() {
       }
       return;
     }
-
+ 
     if (Notification.permission === 'denied') {
       setShowPushPrompt(false);
       return;
     }
-
+ 
     try {
       const key = `notif_prompted_${activeUser.uid}`;
       if (!window.localStorage.getItem(key)) {
@@ -2030,7 +1591,7 @@ function SchoolAppContent() {
     serverCapabilities.vapidPublicKey,
     serverCapabilities.firebasePushConfig,
   ]);
-
+ 
   const handleAllowPushPrompt = async () => {
     if (!activeUser) return;
     setPushPromptBusy(true);
@@ -2052,7 +1613,7 @@ function SchoolAppContent() {
       setShowPushPrompt(false);
     }
   };
-
+ 
   const handleDismissPushPrompt = () => {
     if (activeUser) {
       try {
@@ -2063,10 +1624,10 @@ function SchoolAppContent() {
     }
     setShowPushPrompt(false);
   };
-
+ 
   const refreshPortal = () =>
     portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
-
+ 
   if (mode === 'public' || !activeUser) {
     return (
       <>
@@ -2081,7 +1642,6 @@ function SchoolAppContent() {
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
           settings={settings}
-          schoolSummary={unifiedSummary}
           banners={banners}
           notices={notices}
           studentsPublic={studentsPublic}
@@ -2090,7 +1650,6 @@ function SchoolAppContent() {
           user={activeUser}
           isOffline={isOffline}
           firebaseConfigured={serverCapabilities.firebaseConfigured ?? isFirebaseConfigured}
-          firebaseSource={serverCapabilities.firebaseSource}
           superAdminConfigured={serverCapabilities.superAdminConfigured ?? true}
           onSignInClick={handleGoogleSignIn}
           onCredentialLogin={handleCredentialLogin}
@@ -2099,7 +1658,7 @@ function SchoolAppContent() {
       </>
     );
   }
-
+ 
   return (
     <WorkspaceShell
       lang={lang}
@@ -2134,7 +1693,6 @@ function SchoolAppContent() {
           lang={lang}
           user={activeUser}
           settings={settings}
-          schoolSummary={unifiedSummary}
           students={students}
           teachers={teachers}
           attendance={attendance}
@@ -2152,7 +1710,7 @@ function SchoolAppContent() {
           onNavigate={(tab) => setActiveTab(tab as WorkspaceTab)}
         />
       )}
-
+ 
       {activeTab === 'students' &&
         (hasPermission(activeUser, settings, 'students_view') ||
           hasPermission(activeUser, settings, 'students_admission')) && (
@@ -2171,7 +1729,7 @@ function SchoolAppContent() {
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
-
+ 
       {activeTab === 'teachers' && hasPermission(activeUser, settings, 'teachers_manage') && (
         <TeachersView
           lang={lang}
@@ -2187,7 +1745,7 @@ function SchoolAppContent() {
           onStartDailyEval={handleStartDailyEval}
         />
       )}
-
+ 
       {activeTab === 'dailyEval' &&
         (hasPermission(activeUser, settings, 'daily_eval') ||
           hasPermission(activeUser, settings, 'class_attendance')) && (
@@ -2211,15 +1769,22 @@ function SchoolAppContent() {
             onPortalEvalSuccess={refreshPortal}
           />
         )}
-
+ 
       {activeTab === 'qrScanner' &&
-        (hasPermission(activeUser, settings, 'qr_scan') ||
-          hasPermission(activeUser, settings, 'scanner_status')) && (
-          <QrScannerView
-            lang={lang}
-            user={activeUser}
-            settings={settings}
-            students={students}
+      ট করে নিচের কোড বসান):
+      if (resp.ok && data.token && data.user) {
+        const nextSession = { token: data.token, user: data.user };
+        setPortalSession(nextSession);
+        try {
+          window.localStorage.setItem(PORTAL_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+        } catch {
+          // Ignore storage error
+        }
+        const loaded = await fetchPortalData(data.token);
+        setActiveTab(getDefaultTabForUser(data.user, loaded?.settings || settingsRef.current));
+        setMode('workspace');
+        return null;
+      }
             teachers={teachers}
             qrTokens={qrTokens}
             scanners={scanners}
@@ -2232,7 +1797,7 @@ function SchoolAppContent() {
             onPendingChanged={() => void refreshPending()}
           />
         )}
-
+ 
       {activeTab === 'exams' && hasPermission(activeUser, settings, 'exams_marks') && (
         <ExamsResultsView
           lang={lang}
@@ -2244,7 +1809,7 @@ function SchoolAppContent() {
           onPortalSyncSuccess={refreshPortal}
         />
       )}
-
+ 
       {activeTab === 'finance' &&
         (hasPermission(activeUser, settings, 'finance_fees') ||
           hasPermission(activeUser, settings, 'finance_ledger')) && (
@@ -2259,7 +1824,7 @@ function SchoolAppContent() {
             onPortalSyncSuccess={refreshPortal}
           />
         )}
-
+ 
       {activeTab === 'bannersNotices' && hasPermission(activeUser, settings, 'notices_manage') && (
         <NoticesBannersView
           lang={lang}
@@ -2272,7 +1837,7 @@ function SchoolAppContent() {
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
-
+ 
       {activeTab === 'settings' &&
         (hasPermission(activeUser, settings, 'settings_manage') ||
           hasPermission(activeUser, settings, 'system_settings')) && (
@@ -2295,7 +1860,7 @@ function SchoolAppContent() {
             onCapabilitiesChange={setServerCapabilities}
           />
         )}
-
+ 
       {activeTab === 'library' &&
         hasPermission(activeUser, settings, 'library_access') && (
           <LibraryView
@@ -2309,13 +1874,12 @@ function SchoolAppContent() {
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
-
+ 
       {activeTab === 'myPortal' && (
         <PersonalPortalView
           lang={lang}
           user={activeUser}
           settings={settings}
-          schoolSummary={unifiedSummary}
           myStudents={students}
           myTeachers={teachers}
           peerTeachers={fallbackPeerTeachers}
@@ -2337,7 +1901,7 @@ function SchoolAppContent() {
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
-
+ 
       {showPushPrompt && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-sm w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4">
@@ -2349,11 +1913,32 @@ function SchoolAppContent() {
                 <div>
                   <h3 className="text-base font-bold text-slate-950 dark:text-white">
                     {lang === 'bn' ? 'Notification Allow করবেন?' : 'Allow Notifications?'}
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    {lang === 'bn'
-                      ? 'তাৎক্ষণিক স্কুল সতর্কতা ও বার্তা পান'
-                      : 'Receive instant school alerts & messages'}
+                  প চালুর সময় সেভ করা সেশনের ডাটা অটো-লোড হওয়ার জন্য ঠিক এর উপরে useEffect যুক্ত করুন):
+  useEffect(() => {
+    if (!portalSession?.token) return;
+    void fetchPortalData(portalSession.token).then((loaded) => {
+      if (loaded === null && navigator.onLine) {
+        // টোকেন মেয়াদোত্তীর্ণ হলে কেবল তখনই ক্লিয়ার হবে
+        setPortalSession(null);
+        try {
+          window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }, [portalSession?.token, fetchPortalData]);
+
+  const handleSignOut = async () => {
+    setAuthBannerMsg(null);
+    try {
+      window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    if (portalSession) {
+      setPortalSession(null);
+
                   </p>
                 </div>
               </div>
@@ -2466,7 +2051,7 @@ function SchoolAppContent() {
     </WorkspaceShell>
   );
 }
-
+ 
 export default function App() {
   return (
     <ErrorBoundary>
