@@ -16,6 +16,7 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
 import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
+import { enqueueOperation, type SecondaryWriteSpec } from '../../lib/offlineSync';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import { StandardIdCard } from '../StandardIdCard';
@@ -45,7 +46,11 @@ interface StudentsViewProps {
   examMarks: ExamMark[];
   fees: StudentFee[];
   portalToken?: string | null;
+  isOffline?: boolean;
   onPortalSyncSuccess?: () => void | Promise<void>;
+  onPendingChanged?: () => void | Promise<void>;
+  onLocalStudentsChange?: React.Dispatch<React.SetStateAction<StudentPrivateRecord[]>>;
+  onLocalQrTokensChange?: React.Dispatch<React.SetStateAction<QrToken[]>>;
   onOpenSettings: () => void;
 }
 
@@ -60,7 +65,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   examMarks,
   fees,
   portalToken,
+  isOffline = false,
   onPortalSyncSuccess,
+  onPendingChanged,
+  onLocalStudentsChange,
+  onLocalQrTokensChange,
   onOpenSettings,
 }) => {
   const t = useT(lang);
@@ -114,6 +123,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   });
 
   const canEditStudents = hasPermission(user, settings, 'students_admission');
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
 
   const activeToken = selectedStudent
     ? qrTokens.find((q) => q.studentId === selectedStudent.id && q.active)
@@ -316,7 +326,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setShowStudentPass(false);
     setShowParentPass(false);
     const cleanPhone = stu.guardianPhone === '+8801' ? '' : stu.guardianPhone;
-    const cleanWhatsapp = pickValidPhone(stu.guardianWhatsapp) || (stu.guardianWhatsapp === '+8801' ? '' : stu.guardianWhatsapp || '');
+    const cleanWhatsapp =
+      pickValidPhone(stu.guardianWhatsapp) ||
+      (stu.guardianWhatsapp === '+8801' ? '' : stu.guardianWhatsapp || '');
     setForm({
       studentCode: stu.studentCode,
       admissionNo: stu.admissionNo,
@@ -455,7 +467,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             },
             qrToken: qrTokenPayload,
             portalCredential:
-              trimmedPortalUserId && (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId)
+              trimmedPortalUserId &&
+              (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId)
                 ? {
                     userId: trimmedPortalUserId,
                     password: trimmedPassword || undefined,
@@ -463,7 +476,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   }
                 : undefined,
             parentCredential:
-              trimmedParentId && (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId)
+              trimmedParentId &&
+              (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId)
                 ? {
                     userId: trimmedParentId,
                     password: trimmedParentPass || undefined,
@@ -490,11 +504,93 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         return;
       }
 
+      // অফলাইন মোডে pending_ops কিউতে সংরক্ষণ ও লোকাল স্টেট আপডেট
+      if (effectiveOffline) {
+        const secondaryWrites: SecondaryWriteSpec[] = [
+          {
+            collection: 'student_public_profiles',
+            docId: id,
+            data: {
+              studentCode: privatePayload.studentCode,
+              nameBn: privatePayload.nameBn,
+              nameEn: privatePayload.nameEn,
+              className: privatePayload.className,
+              section: privatePayload.section,
+              roll: privatePayload.roll,
+              academicYear: privatePayload.academicYear,
+              photoUrl: privatePayload.photoUrl,
+              cloudinaryPublicId: privatePayload.cloudinaryPublicId,
+              status: privatePayload.status,
+              updatedBy: user.uid,
+            },
+          },
+        ];
+
+        if (!editing && qrTokenPayload) {
+          const { id: _dropQrId, ...qrFirestoreFields } = qrTokenPayload;
+          void _dropQrId;
+          secondaryWrites.push({
+            collection: 'qr_tokens',
+            docId: tokenId,
+            data: {
+              ...qrFirestoreFields,
+              createdBy: user.uid,
+            },
+          });
+        }
+
+        await enqueueOperation({
+          type: 'student',
+          action: editing ? 'update' : 'create',
+          docId: id,
+          payload: {
+            ...privatePayload,
+            createdBy: editing?.createdBy || user.uid,
+            updatedBy: user.uid,
+          },
+          secondaryWrites,
+        });
+
+        const nextStudentRecord: StudentPrivateRecord = {
+          ...(editing || ({} as StudentPrivateRecord)),
+          ...(privatePayload as unknown as StudentPrivateRecord),
+          id,
+        };
+
+        onLocalStudentsChange?.((prev) => {
+          const exists = prev.some((item) => item.id === id);
+          if (exists) {
+            return prev.map((item) => (item.id === id ? nextStudentRecord : item));
+          }
+          return [nextStudentRecord, ...prev];
+        });
+
+        if (!editing && qrTokenPayload) {
+          onLocalQrTokensChange?.((prev) => [
+            {
+              ...(qrTokenPayload as unknown as QrToken),
+              id: tokenId,
+            },
+            ...prev,
+          ]);
+        }
+
+        if (selectedStudent?.id === id) {
+          setSelectedStudent(nextStudentRecord);
+        }
+
+        await onPendingChanged?.();
+        setShowModal(false);
+        return;
+      }
+
       // Save hashed credential on server when creating or updating User ID / password
       const needsStudentCred =
-        trimmedPortalUserId && (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId);
+        trimmedPortalUserId &&
+        (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId);
       const needsParentCred =
-        trimmedParentId && (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId);
+        trimmedParentId &&
+        (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId);
 
       if (needsStudentCred || needsParentCred) {
         const idToken = await auth.currentUser?.getIdToken();
@@ -625,27 +721,107 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       }
       setShowModal(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'students');
+      if (effectiveOffline) {
+        await enqueueOperation({
+          type: 'student',
+          action: editing ? 'update' : 'create',
+          docId: editing ? editing.id : `stu_${Date.now()}`,
+          payload: {
+            studentCode: form.studentCode.trim(),
+            nameBn: form.nameBn.trim(),
+            nameEn: form.nameEn.trim(),
+            className: form.className.trim(),
+            section: form.section.trim(),
+            roll: form.roll.trim(),
+            guardianName: form.guardianName.trim(),
+            guardianPhone: form.guardianPhone.trim(),
+            status: form.status,
+            createdBy: user.uid,
+          },
+        });
+        await onPendingChanged?.();
+        setShowModal(false);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'students');
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const handleRegenerateQr = async (stu: StudentPrivateRecord) => {
+    const newToken = `QR_${stu.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
+    const activeOldTokens = qrTokens.filter((q) => q.studentId === stu.id && q.active);
+
+    if (effectiveOffline) {
+      const secondaryWrites: SecondaryWriteSpec[] = activeOldTokens.map((oldToken) => ({
+        collection: 'qr_tokens',
+        docId: oldToken.id,
+        data: { active: false },
+      }));
+
+      await enqueueOperation({
+        type: 'student',
+        action: 'update',
+        docId: stu.id,
+        payload: {
+          updatedBy: user.uid,
+          qrToken: newToken,
+        },
+        secondaryWrites: [
+          ...secondaryWrites,
+          {
+            collection: 'qr_tokens',
+            docId: newToken,
+            data: {
+              token: newToken,
+              studentId: stu.id,
+              studentCode: stu.studentCode,
+              nameBn: stu.nameBn,
+              nameEn: stu.nameEn,
+              className: stu.className,
+              section: stu.section,
+              roll: stu.roll,
+              photoUrl: stu.photoUrl || '',
+              active: true,
+              createdBy: user.uid,
+            },
+          },
+        ],
+      });
+
+      onLocalQrTokensChange?.((prev) => [
+        {
+          id: newToken,
+          token: newToken,
+          studentId: stu.id,
+          studentCode: stu.studentCode,
+          nameBn: stu.nameBn,
+          nameEn: stu.nameEn,
+          className: stu.className,
+          section: stu.section,
+          roll: stu.roll,
+          photoUrl: stu.photoUrl || '',
+          active: true,
+        },
+        ...prev.map((q) => (q.studentId === stu.id ? { ...q, active: false } : q)),
+      ]);
+
+      await onPendingChanged?.();
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
-      qrTokens
-        .filter((q) => q.studentId === stu.id && q.active)
-        .forEach((oldToken) => {
-          batch.update(doc(db, 'qr_tokens', oldToken.id), {
-            active: false,
-            updatedAt: now,
-          });
+      activeOldTokens.forEach((oldToken) => {
+        batch.update(doc(db, 'qr_tokens', oldToken.id), {
+          active: false,
+          updatedAt: now,
         });
+      });
 
-      const newToken = `QR_${stu.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
       batch.set(doc(db, 'qr_tokens', newToken), {
         token: newToken,
         studentId: stu.id,
@@ -680,6 +856,44 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   };
 
   const handleDelete = async (stu: StudentPrivateRecord) => {
+    if (effectiveOffline) {
+      const secondaryWrites: SecondaryWriteSpec[] = [
+        {
+          collection: 'student_public_profiles',
+          docId: stu.id,
+          data: {},
+          deleteDoc: true,
+        },
+        ...qrTokens
+          .filter((q) => q.studentId === stu.id)
+          .map((tok) => ({
+            collection: 'qr_tokens',
+            docId: tok.id,
+            data: {},
+            deleteDoc: true,
+          })),
+      ];
+
+      await enqueueOperation({
+        type: 'student',
+        action: 'delete',
+        docId: stu.id,
+        payload: {
+          studentCode: stu.studentCode,
+          nameEn: stu.nameEn,
+        },
+        secondaryWrites,
+      });
+
+      onLocalStudentsChange?.((prev) => prev.filter((item) => item.id !== stu.id));
+      onLocalQrTokensChange?.((prev) => prev.filter((item) => item.studentId !== stu.id));
+      if (selectedStudent?.id === stu.id) {
+        setSelectedStudent(null);
+      }
+      await onPendingChanged?.();
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       batch.delete(doc(db, 'students', stu.id));
@@ -933,7 +1147,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     {isAdmin && canEditStudents && !portalToken && (
                       <button
                         type="button"
-                        onClick={() => handleDelete(stu)}
+                        onClick={() => void handleDelete(stu)}
                         title={t('delete')}
                         className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600"
                       >
@@ -1362,7 +1576,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   qrToken: activeToken?.token,
                 }}
                 qrDataUrl={qrDataUrl}
-                onRegenerateQr={() => handleRegenerateQr(selectedStudent)}
+                onRegenerateQr={() => void handleRegenerateQr(selectedStudent)}
                 qrActionLabel={t('regenerateQr')}
               />
             )}
