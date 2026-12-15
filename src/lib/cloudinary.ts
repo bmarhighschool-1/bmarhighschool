@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { enqueueOfflineUpload, type PendingUploadItem } from './offlineSync';
 
 export type CloudinaryFolder =
   | 'school/banners'
@@ -15,10 +16,22 @@ export interface CloudinaryUploadResult {
   originalBytes: number;
   width: number;
   height: number;
+  isOfflineQueued?: boolean;
 }
 
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_RAW_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function getBuildEnvCloudinary(): { cloudName?: string; uploadPreset?: string } | null {
+  try {
+    const g = globalThis as unknown as {
+      __ENV_CLOUDINARY_PUBLIC__?: { cloudName?: string; uploadPreset?: string };
+    };
+    return g.__ENV_CLOUDINARY_PUBLIC__ ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export function validateImageFile(file: File): string | null {
   if (!ALLOWED_TYPES.has(file.type)) {
@@ -86,6 +99,30 @@ export async function uploadToCloudinary(options: {
     options.folder === 'school/banners' ? 1600 : 1000
   );
 
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const queueItem: Omit<PendingUploadItem, 'status' | 'createdAtIso'> = {
+      uploadId,
+      folder: options.folder,
+      fileName: options.file.name,
+      mimeType: compressed.blob.type || options.file.type || 'image/jpeg',
+      resourceType: 'image',
+      blob: compressed.blob,
+    };
+    await enqueueOfflineUpload(queueItem);
+    const localPreviewUrl = URL.createObjectURL(compressed.blob);
+    options.onProgress?.(100);
+    return {
+      secureUrl: localPreviewUrl,
+      publicId: `offline-queued://${uploadId}`,
+      bytes: compressed.blob.size,
+      originalBytes,
+      width: compressed.width,
+      height: compressed.height,
+      isOfflineQueued: true,
+    };
+  }
+
   // Check if server-side signed upload is configured
   let signedPayload: {
     signed: boolean;
@@ -131,8 +168,7 @@ export async function uploadToCloudinary(options: {
     // ignore
   }
 
-  const buildEnvCloud =
-    typeof __ENV_CLOUDINARY_PUBLIC__ !== 'undefined' ? __ENV_CLOUDINARY_PUBLIC__ : null;
+  const buildEnvCloud = getBuildEnvCloudinary();
 
   const effectiveCloudName =
     (signedPayload.signed ? signedPayload.cloudName : undefined) ||
@@ -224,6 +260,7 @@ export async function uploadPdfToCloudinary(options: {
   publicId: string;
   bytes: number;
   originalBytes: number;
+  isOfflineQueued?: boolean;
 }> {
   const { file, folder = 'school/library' } = options;
   if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
@@ -231,6 +268,28 @@ export async function uploadPdfToCloudinary(options: {
   }
   if (file.size > MAX_PDF_BYTES) {
     throw new Error('PDF file size must be 20 MB or smaller.');
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const queueItem: Omit<PendingUploadItem, 'status' | 'createdAtIso'> = {
+      uploadId,
+      folder,
+      fileName: file.name,
+      mimeType: file.type || 'application/pdf',
+      resourceType: 'raw',
+      blob: file,
+    };
+    await enqueueOfflineUpload(queueItem);
+    const localPreviewUrl = URL.createObjectURL(file);
+    options.onProgress?.(100);
+    return {
+      secureUrl: localPreviewUrl,
+      publicId: `offline-queued://${uploadId}`,
+      bytes: file.size,
+      originalBytes: file.size,
+      isOfflineQueued: true,
+    };
   }
 
   let signedPayload: {
@@ -277,8 +336,7 @@ export async function uploadPdfToCloudinary(options: {
     // ignore
   }
 
-  const buildEnvCloud =
-    typeof __ENV_CLOUDINARY_PUBLIC__ !== 'undefined' ? __ENV_CLOUDINARY_PUBLIC__ : null;
+  const buildEnvCloud = getBuildEnvCloudinary();
 
   const effectiveCloudName =
     (signedPayload.signed ? signedPayload.cloudName : undefined) ||
