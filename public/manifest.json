@@ -1,0 +1,29 @@
+
+{
+  "id": "/",
+  "name": "BMAR High School Management System",
+  "short_name": "BMAR School",
+  "description": "Single-School Management Portal for Students, Guardians, Teachers & Administration",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0B1120",
+  "theme_color": "#065F46",
+  "lang": "bn",
+  "dir": "ltr",
+  "icons": [
+    {
+      "src": "/src/assets/images/school_crest_emblem_1796501622358.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/src/assets/images/school_crest_emblem_1796501622358.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}
