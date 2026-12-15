@@ -27,6 +27,7 @@ import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
 } from '../../lib/notifications';
+import { enqueueOperation, type SecondaryWriteSpec } from '../../lib/offlineSync';
 import { useT } from '../../i18n/translations';
 import type {
   FinanceLedgerEntry,
@@ -45,7 +46,11 @@ interface FinanceViewProps {
   fees: StudentFee[];
   ledger: FinanceLedgerEntry[];
   portalToken?: string | null;
+  isOffline?: boolean;
   onPortalSyncSuccess?: () => void | Promise<void>;
+  onPendingChanged?: () => void | Promise<void>;
+  onLocalFeesChange?: React.Dispatch<React.SetStateAction<StudentFee[]>>;
+  onLocalLedgerChange?: React.Dispatch<React.SetStateAction<FinanceLedgerEntry[]>>;
 }
 
 export const FinanceView: React.FC<FinanceViewProps> = ({
@@ -56,13 +61,18 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   fees,
   ledger,
   portalToken,
+  isOffline = false,
   onPortalSyncSuccess,
+  onPendingChanged,
+  onLocalFeesChange,
+  onLocalLedgerChange,
 }) => {
   const t = useT(lang);
   const isSuperAdmin = user.role === 'super_admin';
   const isAdmin = isSuperAdmin || user.role === 'school_admin';
   const canViewLedger = hasPermission(user, settings, 'finance_ledger');
   const canManageSystem = !portalToken && isSuperAdmin && hasPermission(user, settings, 'system_settings');
+  const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
   const [tab, setTab] = useState<'fees' | 'ledger'>('fees');
 
   const classOptions = Array.from(
@@ -384,16 +394,16 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
     setSaving(true);
     try {
-      const now = serverTimestamp();
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const feeId = `fee_${uniqueSuffix}`;
+      const ledgerId = `inc_${uniqueSuffix}`;
       const receiptNo = `RCP-${Date.now().toString().slice(-6)}`;
       const netDue = Math.max(0, cleanDue - cleanDiscount);
       const status: StudentFee['status'] =
         cleanPaid >= netDue ? 'Paid' : cleanPaid > 0 ? 'Partial' : 'Unpaid';
       const todayStr = new Date().toISOString().slice(0, 10);
 
-      const feeDocBase = {
+      const feeDocBase: Omit<StudentFee, 'id'> = {
         studentId: stu.id,
         studentCode: (stu.studentCode || stu.id).slice(0, 40),
         studentNameBn: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
@@ -414,6 +424,61 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         parentUid: (stu.parentUid || '').slice(0, 128),
         collectedBy: actorUid,
       };
+
+      if (effectiveOffline && !portalToken) {
+        const secondaryWrites: SecondaryWriteSpec[] = [];
+        const ledgerEntry: FinanceLedgerEntry = {
+          id: ledgerId,
+          type: 'Income',
+          category: `Student Fee (${feeType})`.slice(0, 100),
+          description: `${feeDocBase.studentCode} (${feeDocBase.className}) — ${cleanMonth}`.slice(0, 400),
+          amount: cleanPaid,
+          accountType: paymentMethod === 'Bank' ? 'Bank' : 'Cash',
+          date: todayStr,
+          referenceNo: receiptNo,
+          recordedBy: actorUid,
+        };
+
+        if (cleanPaid > 0) {
+          const { id: _dropLedId, ...ledgerPayload } = ledgerEntry;
+          void _dropLedId;
+          secondaryWrites.push({
+            collection: 'finance_ledger',
+            docId: ledgerId,
+            data: ledgerPayload,
+          });
+        }
+
+        await enqueueOperation({
+          type: 'fee',
+          action: 'create',
+          docId: feeId,
+          payload: {
+            ...feeDocBase,
+            createdBy: actorUid,
+          },
+          secondaryWrites,
+        });
+
+        const recordedReceipt: StudentFee = {
+          id: feeId,
+          ...feeDocBase,
+        };
+        onLocalFeesChange?.((prev) => [recordedReceipt, ...prev]);
+        if (cleanPaid > 0) {
+          onLocalLedgerChange?.((prev) => [ledgerEntry, ...prev]);
+        }
+        await onPendingChanged?.();
+        setActiveReceipt(recordedReceipt);
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `অফলাইন কিউতে ফি সংরক্ষিত হয়েছে! রসিদ নং ${receiptNo} — ${stu.nameBn} (৳${cleanPaid})`
+              : `Fee queued offline! Receipt ${receiptNo} — ${stu.nameEn} (৳${cleanPaid})`,
+        });
+        return;
+      }
 
       if (portalToken) {
         const feeResp = await fetch('/api/portal/fees', {
@@ -436,7 +501,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               Authorization: `Bearer ${portalToken}`,
             },
             body: JSON.stringify({
-              docId: `inc_${uniqueSuffix}`,
+              docId: ledgerId,
               payload: {
                 type: 'Income',
                 category: `Student Fee (${feeType})`.slice(0, 100),
@@ -493,6 +558,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         return;
       }
 
+      const now = serverTimestamp();
       const feeDocPayload = {
         ...feeDocBase,
         createdAt: now,
@@ -503,7 +569,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       batch.set(doc(db, 'student_fees', feeId), feeDocPayload);
 
       if (cleanPaid > 0) {
-        batch.set(doc(db, 'finance_ledger', `inc_${uniqueSuffix}`), {
+        batch.set(doc(db, 'finance_ledger', ledgerId), {
           type: 'Income',
           category: `Student Fee (${feeType})`.slice(0, 100),
           description: `${feeDocPayload.studentCode} (${feeDocPayload.className}) — ${cleanMonth}`.slice(0, 400),
@@ -604,7 +670,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
       const recordedReceipt: StudentFee = {
         id: feeId,
-        ...feeDocPayload,
+        ...feeDocBase,
       };
       setActiveReceipt(recordedReceipt);
       setFeedback({
@@ -615,6 +681,52 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Fee recorded successfully! Receipt ${receiptNo} — ${stu.nameEn} (৳${cleanPaid})`,
       });
     } catch (err) {
+      if (effectiveOffline && !portalToken) {
+        const offlineFeeId = `fee_off_${Date.now()}`;
+        const offlineFee: StudentFee = {
+          id: offlineFeeId,
+          studentId: stu.id,
+          studentCode: stu.studentCode || stu.id,
+          studentNameBn: stu.nameBn || stu.nameEn || 'Student',
+          studentNameEn: stu.nameEn || stu.nameBn || 'Student',
+          className: stu.className || 'Class 9',
+          subject: subject.trim(),
+          feeType,
+          monthLabel: cleanMonth,
+          amountDue: cleanDue,
+          discount: cleanDiscount,
+          fine: 0,
+          amountPaid: cleanPaid,
+          status:
+            cleanPaid >= Math.max(0, cleanDue - cleanDiscount)
+              ? 'Paid'
+              : cleanPaid > 0
+                ? 'Partial'
+                : 'Unpaid',
+          receiptNo: `RCP-${Date.now().toString().slice(-6)}`,
+          paymentMethod: paymentMethod || 'Cash',
+          paidDate: new Date().toISOString().slice(0, 10),
+          collectedBy: actorUid,
+        };
+        await enqueueOperation({
+          type: 'fee',
+          action: 'create',
+          docId: offlineFeeId,
+          payload: offlineFee,
+        });
+        onLocalFeesChange?.((prev) => [offlineFee, ...prev]);
+        await onPendingChanged?.();
+        setActiveReceipt(offlineFee);
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? 'অফলাইনে ফি কিউ করা হয়েছে; অনলাইনে আসলে সিঙ্ক হবে।'
+              : 'Fee queued offline; will sync when online.',
+        });
+        return;
+      }
+
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({
         type: 'err',
@@ -659,16 +771,76 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     setSaving(true);
     try {
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const ledgerId = `inc_${uniqueSuffix}`;
+      const feePatch: Record<string, unknown> = {
+        discount: cleanDiscount,
+        amountPaid: nextTotalPaid,
+        status: nextStatus,
+        receiptNo: receiptNo.slice(0, 60),
+        paymentMethod: (editFeeMethod || 'Cash').slice(0, 40),
+        paidDate: todayStr,
+      };
+      if (isAdmin) {
+        feePatch.amountDue = cleanDue;
+      }
+
+      if (effectiveOffline && !portalToken) {
+        const secondaryWrites: SecondaryWriteSpec[] = [];
+        const ledgerEntry: FinanceLedgerEntry = {
+          id: ledgerId,
+          type: 'Income',
+          category: `Due Payment (${editingFee.feeType})`.slice(0, 100),
+          description: `${editingFee.studentCode} (${editingFee.className}) — ${editingFee.monthLabel}`.slice(0, 400),
+          amount: cleanAddPaid,
+          accountType: editFeeMethod === 'Bank' ? 'Bank' : 'Cash',
+          date: todayStr,
+          referenceNo: receiptNo,
+          recordedBy: actorUid,
+        };
+        if (cleanAddPaid > 0) {
+          const { id: _dropLedId, ...ledgerPayload } = ledgerEntry;
+          void _dropLedId;
+          secondaryWrites.push({
+            collection: 'finance_ledger',
+            docId: ledgerId,
+            data: ledgerPayload,
+          });
+        }
+
+        await enqueueOperation({
+          type: 'fee',
+          action: 'update',
+          docId: editingFee.id,
+          payload: feePatch,
+          secondaryWrites,
+        });
+
+        onLocalFeesChange?.((prev) =>
+          prev.map((item) =>
+            item.id === editingFee.id
+              ? ({ ...item, ...feePatch } as StudentFee)
+              : item
+          )
+        );
+        if (cleanAddPaid > 0) {
+          onLocalLedgerChange?.((prev) => [ledgerEntry, ...prev]);
+        }
+        await onPendingChanged?.();
+        setEditingFee(null);
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `অফলাইনে ফি আপডেট হয়েছে (মোট পরিশোধিত: ৳${nextTotalPaid}, স্ট্যাটাস: ${nextStatus})`
+              : `Fee updated offline (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
+        });
+        return;
+      }
+
       if (portalToken) {
         const feePayload = {
           ...editingFee,
-          discount: cleanDiscount,
-          amountPaid: nextTotalPaid,
-          status: nextStatus,
-          receiptNo: receiptNo.slice(0, 60),
-          paymentMethod: (editFeeMethod || 'Cash').slice(0, 40),
-          paidDate: todayStr,
-          ...(isAdmin ? { amountDue: cleanDue } : {}),
+          ...feePatch,
         };
         const resp = await fetch('/api/portal/fees', {
           method: 'POST',
@@ -690,7 +862,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               Authorization: `Bearer ${portalToken}`,
             },
             body: JSON.stringify({
-              docId: `inc_${uniqueSuffix}`,
+              docId: ledgerId,
               payload: {
                 type: 'Income',
                 category: `Due Payment (${editingFee.feeType})`.slice(0, 100),
@@ -751,23 +923,13 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
-      const feePatch: Record<string, unknown> = {
-        discount: cleanDiscount,
-        amountPaid: nextTotalPaid,
-        status: nextStatus,
-        receiptNo: receiptNo.slice(0, 60),
-        paymentMethod: (editFeeMethod || 'Cash').slice(0, 40),
-        paidDate: todayStr,
+      batch.update(doc(db, 'student_fees', editingFee.id), {
+        ...feePatch,
         updatedAt: now,
-      };
-      if (isAdmin) {
-        feePatch.amountDue = cleanDue;
-      }
-
-      batch.update(doc(db, 'student_fees', editingFee.id), feePatch);
+      });
 
       if (cleanAddPaid > 0) {
-        batch.set(doc(db, 'finance_ledger', `inc_${uniqueSuffix}`), {
+        batch.set(doc(db, 'finance_ledger', ledgerId), {
           type: 'Income',
           category: `Due Payment (${editingFee.feeType})`.slice(0, 100),
           description: `${editingFee.studentCode} (${editingFee.className}) — ${editingFee.monthLabel}`.slice(0, 400),
@@ -888,6 +1050,27 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     if (!isAdmin) return;
     setSaving(true);
     try {
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'fee',
+          action: 'delete',
+          docId: fee.id,
+          payload: { receiptNo: fee.receiptNo || fee.studentCode },
+        });
+        onLocalFeesChange?.((prev) => prev.filter((f) => f.id !== fee.id));
+        setConfirmDeleteFeeId(null);
+        if (activeReceipt?.id === fee.id) setActiveReceipt(null);
+        await onPendingChanged?.();
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `অফলাইনে ফি রেকর্ড (${fee.receiptNo || fee.studentCode}) ডিলিট কিউ করা হয়েছে।`
+              : `Queued fee deletion offline (${fee.receiptNo || fee.studentCode}).`,
+        });
+        return;
+      }
+
       if (portalToken) {
         const resp = await fetch('/api/portal/fees', {
           method: 'POST',
@@ -947,7 +1130,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const entryId = `led_${uniqueSuffix}`;
       const cleanAmt = Number.isFinite(Number(ledgerAmount)) ? Math.max(0, Number(ledgerAmount)) : 0;
-      const entryBase = {
+      const entryBase: Omit<FinanceLedgerEntry, 'id'> = {
         type: ledgerType,
         category: (ledgerCategory.trim() || 'General').slice(0, 100),
         description: ledgerDescription.trim().slice(0, 400),
@@ -957,6 +1140,26 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         referenceNo: `TXN-${Date.now().toString().slice(-5)}`,
         recordedBy: actorUid,
       };
+
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'ledger',
+          action: 'create',
+          docId: entryId,
+          payload: entryBase,
+        });
+        onLocalLedgerChange?.((prev) => [{ id: entryId, ...entryBase }, ...prev]);
+        await onPendingChanged?.();
+        setLedgerDescription('');
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `অফলাইনে ${ledgerType === 'Income' ? 'আয়' : 'ব্যয়'} এন্ট্রি কিউ করা হয়েছে।`
+              : `${ledgerType} entry queued offline.`,
+        });
+        return;
+      }
 
       if (portalToken) {
         const resp = await fetch('/api/portal/ledger', {
@@ -1031,7 +1234,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const cleanAmt = Number.isFinite(Number(editLedgerAmount))
         ? Math.max(0, Number(editLedgerAmount))
         : 0;
-      const patch = {
+      const patch: Partial<FinanceLedgerEntry> = {
         type: editLedgerType,
         category: (editLedgerCategory.trim() || 'General').slice(0, 100),
         description: editLedgerDescription.trim().slice(0, 400),
@@ -1040,6 +1243,25 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         date: (editLedgerDate.trim() || editingLedger.date).slice(0, 20),
         referenceNo: editLedgerRef.trim().slice(0, 60),
       };
+
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'ledger',
+          action: 'update',
+          docId: editingLedger.id,
+          payload: patch,
+        });
+        onLocalLedgerChange?.((prev) =>
+          prev.map((item) => (item.id === editingLedger.id ? { ...item, ...patch } : item))
+        );
+        await onPendingChanged?.();
+        setEditingLedger(null);
+        setFeedback({
+          type: 'ok',
+          text: lang === 'bn' ? 'অফলাইনে ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated offline.',
+        });
+        return;
+      }
 
       if (portalToken) {
         const resp = await fetch('/api/portal/ledger', {
@@ -1098,6 +1320,23 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     if (!actorUid) return;
     setSaving(true);
     try {
+      if (effectiveOffline && !portalToken) {
+        await enqueueOperation({
+          type: 'ledger',
+          action: 'delete',
+          docId: entry.id,
+          payload: { description: entry.description, amount: entry.amount },
+        });
+        onLocalLedgerChange?.((prev) => prev.filter((item) => item.id !== entry.id));
+        setConfirmDeleteLedgerId(null);
+        await onPendingChanged?.();
+        setFeedback({
+          type: 'ok',
+          text: lang === 'bn' ? 'অফলাইনে ক্যাশবুক এন্ট্রি ডিলিট কিউ করা হয়েছে।' : 'Cashbook entry deletion queued offline.',
+        });
+        return;
+      }
+
       if (portalToken) {
         const resp = await fetch('/api/portal/ledger', {
           method: 'POST',
@@ -2336,7 +2575,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handlePurgeAllRecords}
+                onClick={() => void handlePurgeAllRecords()}
                 disabled={purgeBusy}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-600 disabled:opacity-50"
               >
