@@ -49,12 +49,14 @@ export const CloudinaryImageUpload: React.FC<CloudinaryImageUploadProps> = ({
         uploadPreset,
         onProgress: (pct) => setProgress(pct),
       });
-      const origKb = Math.round(result.originalBytes / 1024);
-      const compKb = Math.round(result.bytes / 1024);
+      const origKb = Math.max(1, Math.round(result.originalBytes / 1024));
+      const compKbNum = result.bytes / 1024;
+      const compKb = compKbNum < 100 ? compKbNum.toFixed(1) : String(Math.round(compKbNum));
+      const dimLabel = result.width && result.height ? ` • ${result.width}×${result.height}` : '';
       setStatusMsg(
         lang === 'bn'
-          ? `Cloudinary-তে সংরক্ষিত (${origKb} KB → ${compKb} KB)`
-          : `Saved to Cloudinary (${origKb} KB → ${compKb} KB)`
+          ? `Cloudinary-তে সংরক্ষিত (${origKb} KB → ${compKb} KB${dimLabel})`
+          : `Saved to Cloudinary (${origKb} KB → ${compKb} KB${dimLabel})`
       );
       onUploaded({ secureUrl: result.secureUrl, publicId: result.publicId });
     } catch (err) {
@@ -145,8 +147,8 @@ export const CloudinaryImageUpload: React.FC<CloudinaryImageUploadProps> = ({
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
             {lang === 'bn'
-              ? 'JPG, PNG বা WebP (সর্বোচ্চ ১০ MB) — আপলোডের আগে স্বয়ংক্রিয়ভাবে অপ্টিমাইজ হয়।'
-              : 'JPG, PNG, or WebP (max 10 MB) — automatically compressed before Cloudinary upload.'}
+              ? 'JPG, PNG বা WebP (সর্বোচ্চ ১০ MB) — আপলোডের আগে স্বয়ংক্রিয়ভাবে সর্বোচ্চ ৩০ KB-তে কমপ্রেস হয়।'
+              : 'JPG, PNG, or WebP (max 10 MB) — automatically compressed to ≤ 30 KB before Cloudinary upload.'}
           </p>
 
           {statusMsg && (

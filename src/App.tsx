@@ -92,6 +92,10 @@ import { ExamsResultsView } from './components/views/ExamsResultsView';
 import { FinanceView } from './components/views/FinanceView';
 import { NoticesBannersView } from './components/views/NoticesBannersView';
 import { SettingsAndLogsView } from './components/views/SettingsAndLogsView';
+import {
+  DatabaseManagementView,
+  type DatabaseManagementSection,
+} from './components/views/DatabaseManagementView';
 import { PersonalPortalView } from './components/views/PersonalPortalView';
 import { LibraryView } from './components/views/LibraryView';
 import { CentralMessenger } from './components/CentralMessenger';
@@ -165,6 +169,7 @@ function SchoolAppContent() {
   const [darkMode, setDarkMode] = useState(false);
   const [mode, setMode] = useState<'public' | 'workspace'>('public');
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
+  const [databaseSection, setDatabaseSection] = useState<DatabaseManagementSection>('backup');
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
 
@@ -281,10 +286,15 @@ function SchoolAppContent() {
     useState<MessengerCategory>('all');
   const [messengerInitialConversationId, setMessengerInitialConversationId] = useState('');
   const seenNotificationIdsRef = useRef<Set<string> | null>(null);
+  const messengerSignatureRef = useRef<string>('');
+  const lastAuthUidRef = useRef<string | null>(null);
+  const messengerChannelRef = useRef<BroadcastChannel | null>(null);
 
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
+  const activeUserRef = useRef(activeUser);
+  activeUserRef.current = activeUser;
 
   const historyReadyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
@@ -334,6 +344,8 @@ function SchoolAppContent() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  const hasActiveUser = Boolean(activeUser);
+
   useEffect(() => {
     if (!historyReadyRef.current) return;
     if (skipHistoryPushRef.current) {
@@ -341,7 +353,7 @@ function SchoolAppContent() {
       return;
     }
     const effectiveMode: 'public' | 'workspace' =
-      mode === 'workspace' && activeUser ? 'workspace' : 'public';
+      mode === 'workspace' && hasActiveUser ? 'workspace' : 'public';
     const current = window.history.state as {
       portalView?: 'public' | 'workspace';
       activeTab?: WorkspaceTab;
@@ -357,7 +369,7 @@ function SchoolAppContent() {
       '',
       window.location.pathname + window.location.search
     );
-  }, [mode, activeTab, activeUser]);
+  }, [mode, activeTab, hasActiveUser]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -465,29 +477,81 @@ function SchoolAppContent() {
     const bearer = await getActiveBearerToken(portalSession?.token || null);
     return bearer ? { Authorization: `Bearer ${bearer}` } : {};
   }, [portalSession?.token]);
+  const getCentralAuthHeadersRef = useRef(getCentralAuthHeaders);
+  getCentralAuthHeadersRef.current = getCentralAuthHeaders;
 
-  const fetchCentralBootstrap = useCallback(async () => {
-    if (!activeUser) {
+  const fetchCentralBootstrap = useCallback(async (silent = false) => {
+    const currentActiveUser = activeUserRef.current;
+    if (!currentActiveUser) {
+      messengerSignatureRef.current = '';
       setMessengerBootstrap(null);
       return;
     }
     if (!navigator.onLine) {
-      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(activeUser.uid);
+      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
       if (cached) setMessengerBootstrap(cached);
       return;
     }
-    const headers = await getCentralAuthHeaders();
+    const headers = await getCentralAuthHeadersRef.current();
     if (!headers.Authorization) return;
-    setMessengerLoading(true);
+    if (!silent) setMessengerLoading(true);
     try {
       const resp = await fetch('/api/central-messenger/bootstrap', { headers });
       if (!resp.ok) return;
       const data = (await resp.json()) as CentralMessengerBootstrapResponse;
       if (!data.ok) return;
-      setMessengerBootstrap(data);
-      void saveMessengerCache(activeUser.uid, data);
 
-      const incoming = data.userNotifications || [];
+      const convs = data.conversations || [];
+      const msgs = data.messages || [];
+      const notifs = data.userNotifications || [];
+      const bcasts = data.classBroadcasts || [];
+      const blocked = data.blockedUsers || [];
+      const mutes = data.muteSettings || [];
+      const dir = data.directory || [];
+      const pref = data.notificationPreference;
+      const latestMsgId = msgs.length > 0 ? msgs[msgs.length - 1]?.id || '' : '';
+      const latestConvAt = convs.reduce(
+        (acc, c) => (c.lastMessageAt && c.lastMessageAt > acc ? c.lastMessageAt : acc),
+        ''
+      );
+      const unreadNotifCount = notifs.filter((n) => !n.read).length;
+      const unreadConvTotal = convs.reduce(
+        (sum, c) => sum + Number(c.unreadByUid?.[currentActiveUser.uid] || 0),
+        0
+      );
+      const sig = [
+        data.unreadCount || 0,
+        convs.length,
+        latestConvAt,
+        unreadConvTotal,
+        msgs.length,
+        latestMsgId,
+        notifs.length,
+        unreadNotifCount,
+        bcasts.length,
+        blocked.filter((b) => b.active !== false).length,
+        mutes.length,
+        dir.length,
+        pref?.updatedAt || '',
+        pref?.soundEnabled !== false ? '1' : '0',
+        pref?.soundPreset || pref?.selectedPreset || '',
+        pref?.volume ?? '',
+        pref?.muteAll ? '1' : '0',
+        (pref?.mutedCategories || []).join(','),
+        pref?.themeMode || '',
+        pref?.themeColor || '',
+        pref?.enterToSend ? '1' : '0',
+        pref?.fontSize || '',
+        pref?.showPopups !== false ? '1' : '0',
+      ].join('|');
+
+      if (sig !== messengerSignatureRef.current) {
+        messengerSignatureRef.current = sig;
+        setMessengerBootstrap(data);
+        void saveMessengerCache(currentActiveUser.uid, data);
+      }
+
+      const incoming = notifs;
       if (seenNotificationIdsRef.current === null) {
         seenNotificationIdsRef.current = new Set(incoming.map((n) => n.id));
       } else {
@@ -516,18 +580,21 @@ function SchoolAppContent() {
         }
       }
     } catch {
-      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(activeUser.uid);
-      if (cached) setMessengerBootstrap(cached);
+      if (!silent) {
+        const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
+        if (cached) setMessengerBootstrap(cached);
+      }
     } finally {
-      setMessengerLoading(false);
+      if (!silent) setMessengerLoading(false);
     }
-  }, [activeUser, getCentralAuthHeaders]);
+  }, []);
 
   const flushOfflineMessengerQueue = useCallback(async () => {
-    if (!navigator.onLine || !activeUser) return;
+    const currentActiveUser = activeUserRef.current;
+    if (!navigator.onLine || !currentActiveUser) return;
     const pendingMsgs = await listPendingMessengerMessages();
     if (pendingMsgs.length === 0) return;
-    const headers = await getCentralAuthHeaders();
+    const headers = await getCentralAuthHeadersRef.current();
     if (!headers.Authorization) return;
     for (const item of pendingMsgs) {
       try {
@@ -553,24 +620,66 @@ function SchoolAppContent() {
         // retry on next online event
       }
     }
-    await fetchCentralBootstrap();
-  }, [activeUser, getCentralAuthHeaders, fetchCentralBootstrap]);
+    await fetchCentralBootstrap(true);
+  }, [fetchCentralBootstrap]);
 
-  // Bootstrap Central Messenger & listen for Service Worker deep-links
+  // Bootstrap Central Messenger, silent background sync & listen for Service Worker deep-links
   useEffect(() => {
     seenNotificationIdsRef.current = null;
-    if (!activeUser) {
+    messengerSignatureRef.current = '';
+    if (!activeUser?.uid) {
       setMessengerBootstrap(null);
       return;
     }
-    void fetchCentralBootstrap();
+    void fetchCentralBootstrap(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void fetchCentralBootstrap();
+        void fetchCentralBootstrap(true);
       }
-    }, 12_000);
-    return () => window.clearInterval(timer);
-  }, [activeUser?.uid, fetchCentralBootstrap]);
+    }, 8_000);
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void fetchCentralBootstrap(true);
+      }
+    };
+    const onNetworkOnline = () => {
+      void flushOfflineMessengerQueue();
+      void fetchCentralBootstrap(true);
+    };
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('school_messenger_sync');
+        messengerChannelRef.current = bc;
+        bc.onmessage = (ev) => {
+          if (ev.data?.type === 'MESSENGER_UPDATED') {
+            void fetchCentralBootstrap(true);
+          }
+        };
+      }
+    } catch {
+      // ignore BroadcastChannel unsupported
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('focus', onVisibilityOrFocus);
+    window.addEventListener('online', onNetworkOnline);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      window.removeEventListener('online', onNetworkOnline);
+      if (bc) {
+        bc.close();
+        if (messengerChannelRef.current === bc) {
+          messengerChannelRef.current = null;
+        }
+      }
+    };
+  }, [activeUser?.uid, fetchCentralBootstrap, flushOfflineMessengerQueue]);
 
   useEffect(() => {
     const applyDeepLink = (params: {
@@ -578,7 +687,7 @@ function SchoolAppContent() {
       conversationId?: string;
       category?: string;
     }) => {
-      if (!activeUser) return;
+      if (!activeUserRef.current) return;
       if (params.openMessenger || params.conversationId || params.category) {
         if (params.category) {
           setMessengerInitialCategory(params.category as MessengerCategory);
@@ -615,7 +724,7 @@ function SchoolAppContent() {
           conversationId: d.conversationId || '',
           category: d.category || 'all',
         });
-        void fetchCentralBootstrap();
+        void fetchCentralBootstrap(true);
       }
     };
 
@@ -626,7 +735,7 @@ function SchoolAppContent() {
       navigator.serviceWorker?.removeEventListener?.('message', onSwMessage);
       window.removeEventListener('pointerdown', unlockOnce);
     };
-  }, [activeUser, fetchCentralBootstrap]);
+  }, [activeUser?.uid, fetchCentralBootstrap]);
 
   const handleSyncNow = useCallback(async () => {
     if (!navigator.onLine || !activeUser) return;
@@ -895,6 +1004,7 @@ function SchoolAppContent() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (!fbUser) {
+        lastAuthUidRef.current = null;
         setUserAccount(null);
         setAuthReady(true);
         setMode((prev) => (portalSession ? prev : 'public'));
@@ -1047,7 +1157,10 @@ function SchoolAppContent() {
 
           setUserAccount(account);
           setPortalSession(null);
-          setActiveTab(getDefaultTabForUser(account, settingsRef.current));
+          if (lastAuthUidRef.current !== fbUser.uid) {
+            lastAuthUidRef.current = fbUser.uid;
+            setActiveTab(getDefaultTabForUser(account, settingsRef.current));
+          }
         } else {
           if (!isServerPrimarySuperAdmin && serverSession.accountStatus === 'disabled') {
             await signOut(auth).catch(() => {});
@@ -1113,7 +1226,10 @@ function SchoolAppContent() {
           }
           setUserAccount(newAccount);
           setPortalSession(null);
-          setActiveTab(getDefaultTabForUser(newAccount, settingsRef.current));
+          if (lastAuthUidRef.current !== fbUser.uid) {
+            lastAuthUidRef.current = fbUser.uid;
+            setActiveTab(getDefaultTabForUser(newAccount, settingsRef.current));
+          }
         }
       } catch (err) {
         console.error('Auth initialization warning:', err);
@@ -1232,6 +1348,8 @@ function SchoolAppContent() {
             hasPermission(activeUser, settings, 'settings_manage') ||
             hasPermission(activeUser, settings, 'system_settings')
           );
+        case 'databaseManagement':
+          return activeUser.role === 'super_admin' || activeUser.role === 'school_admin';
         case 'library':
           return hasPermission(activeUser, settings, 'library_access');
         case 'myPortal':
@@ -2693,7 +2811,7 @@ function SchoolAppContent() {
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ notificationIds: [notifId], dismissPopupOnly: true }),
       });
-      await fetchCentralBootstrap();
+      await fetchCentralBootstrap(true);
     } catch {
       // ignore
     }
@@ -2711,7 +2829,7 @@ function SchoolAppContent() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({ notificationIds: [notif.id] }),
-        }).then(() => fetchCentralBootstrap());
+        }).then(() => fetchCentralBootstrap(true));
       }
     } catch {
       // ignore
@@ -2758,14 +2876,16 @@ function SchoolAppContent() {
         />
         {activeUser && (
           <>
-            <OfficialAnnouncementPopup
-              lang={lang}
-              schoolNameBn={settings.nameBn}
-              schoolNameEn={settings.nameEn}
-              notifications={messengerBootstrap?.userNotifications || []}
-              onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
-              onOpenNotification={(n) => void handleOpenPopupNotification(n)}
-            />
+            {messengerBootstrap?.notificationPreference?.showPopups !== false && (
+              <OfficialAnnouncementPopup
+                lang={lang}
+                schoolNameBn={settings.nameBn}
+                schoolNameEn={settings.nameEn}
+                notifications={messengerBootstrap?.userNotifications || []}
+                onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
+                onOpenNotification={(n) => void handleOpenPopupNotification(n)}
+              />
+            )}
             <CentralMessenger
               open={messengerOpen}
               onClose={() => setMessengerOpen(false)}
@@ -2776,9 +2896,11 @@ function SchoolAppContent() {
               bootstrap={messengerBootstrap}
               loading={messengerLoading}
               isOffline={isOffline}
+              portalDarkMode={darkMode}
+              onTogglePortalDarkMode={() => setDarkMode((d) => !d)}
               initialCategory={messengerInitialCategory}
               initialConversationId={messengerInitialConversationId}
-              onRefresh={fetchCentralBootstrap}
+              onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
               getAuthHeaders={getCentralAuthHeaders}
             />
           </>
@@ -2841,9 +2963,14 @@ function SchoolAppContent() {
           isOffline={isOffline}
           syncing={syncing}
           seeding={seeding}
+          portalToken={portalSession?.token || null}
           onSyncNow={() => void handleSyncNow()}
           onSeedDemo={() => void handleSeedDemo()}
           onNavigate={(tab) => setActiveTab(tab as WorkspaceTab)}
+          onOpenDatabaseSection={(sec) => {
+            setDatabaseSection(sec);
+            setActiveTab('databaseManagement');
+          }}
         />
       )}
 
@@ -2989,6 +3116,20 @@ function SchoolAppContent() {
             centralBootstrap={messengerBootstrap}
             onRefreshCentralBootstrap={fetchCentralBootstrap}
             onCapabilitiesChange={setServerCapabilities}
+          />
+        )}
+
+      {activeTab === 'databaseManagement' &&
+        (activeUser.role === 'super_admin' || activeUser.role === 'school_admin') && (
+          <DatabaseManagementView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            portalToken={portalSession?.token || null}
+            initialSection={databaseSection}
+            onDataChanged={() => {
+              void refreshPortal();
+            }}
           />
         )}
 
@@ -3160,14 +3301,16 @@ function SchoolAppContent() {
         </div>
       )}
     </WorkspaceShell>
-    <OfficialAnnouncementPopup
-      lang={lang}
-      schoolNameBn={settings.nameBn}
-      schoolNameEn={settings.nameEn}
-      notifications={messengerBootstrap?.userNotifications || []}
-      onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
-      onOpenNotification={(n) => void handleOpenPopupNotification(n)}
-    />
+    {messengerBootstrap?.notificationPreference?.showPopups !== false && (
+      <OfficialAnnouncementPopup
+        lang={lang}
+        schoolNameBn={settings.nameBn}
+        schoolNameEn={settings.nameEn}
+        notifications={messengerBootstrap?.userNotifications || []}
+        onDismissPopup={(id) => void handleDismissAnnouncementPopup(id)}
+        onOpenNotification={(n) => void handleOpenPopupNotification(n)}
+      />
+    )}
     <CentralMessenger
       open={messengerOpen}
       onClose={() => setMessengerOpen(false)}
@@ -3178,9 +3321,11 @@ function SchoolAppContent() {
       bootstrap={messengerBootstrap}
       loading={messengerLoading}
       isOffline={isOffline}
+      portalDarkMode={darkMode}
+      onTogglePortalDarkMode={() => setDarkMode((d) => !d)}
       initialCategory={messengerInitialCategory}
       initialConversationId={messengerInitialConversationId}
-      onRefresh={fetchCentralBootstrap}
+      onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
       getAuthHeaders={getCentralAuthHeaders}
     />
     </>

@@ -756,6 +756,27 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidDeletionHistory(data) {
+      return data.keys().hasAll(['targetYear', 'targetMonth', 'totalDeleted', 'backupFileName', 'backupSha256', 'deletedByUid', 'deletedByRole', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'targetYear', 'targetMonth', 'totalDeleted', 'deletedCounts',
+          'cloudinaryDestroyed', 'backupFileName', 'backupSha256', 'backupSizeBytes',
+          'deletedByUid', 'deletedByEmail', 'deletedByRole', 'createdAt'
+        ]) &&
+        isValidReqStr(data, 'targetYear', 4, 10) &&
+        isValidReqStr(data, 'targetMonth', 2, 10) &&
+        data.totalDeleted is number && data.totalDeleted >= 0 &&
+        (!('deletedCounts' in data) || data.deletedCounts is map) &&
+        (!('cloudinaryDestroyed' in data) || (data.cloudinaryDestroyed is number && data.cloudinaryDestroyed >= 0)) &&
+        isValidReqStr(data, 'backupFileName', 1, 240) &&
+        isValidReqStr(data, 'backupSha256', 16, 128) &&
+        (!('backupSizeBytes' in data) || (data.backupSizeBytes is number && data.backupSizeBytes >= 0)) &&
+        isValidId(data.deletedByUid) &&
+        isValidOptStr(data, 'deletedByEmail', 200) &&
+        isValidReqStr(data, 'deletedByRole', 1, 60) &&
+        isValidDateOrTs(data.createdAt);
+    }
+
     function isTargetPrimarySuperAdminInUsers(uid) {
       return exists(/databases/$(database)/documents/users/$(uid)) &&
         'isPrimarySuperAdmin' in get(/databases/$(database)/documents/users/$(uid)).data &&
@@ -1926,6 +1947,16 @@ service cloud.firestore {
       allow list: if isStaff();
       allow create, update: if isStaff() && isValidId(logId) && isValidMessageDeliveryLog(incoming());
       allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // 35. Immutable Year-Month Deletion History (Admins Only, Never Deleted/Modified)
+    match /deletion_history/{historyId} {
+      allow get: if isValidId(historyId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(historyId) && isValidDeletionHistory(incoming()) &&
+        incoming().deletedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

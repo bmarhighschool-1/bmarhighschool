@@ -142,7 +142,7 @@ function resolveSchoolPolicyNode(settings?: Record<string, any> | null): SchoolN
     ? settings.notificationPolicy
     : {};
   return {
-    allowStudentToStudent: np.allowStudentToStudent !== undefined ? Boolean(np.allowStudentToStudent) : false,
+    allowStudentToStudent: np.allowStudentToStudent !== undefined ? Boolean(np.allowStudentToStudent) : true,
     allowStudentToTeacher: np.allowStudentToTeacher !== undefined ? Boolean(np.allowStudentToTeacher) : true,
     allowParentToTeacher: np.allowParentToTeacher !== undefined ? Boolean(np.allowParentToTeacher) : true,
     allowTeacherClassBroadcastParentCopy:
@@ -431,20 +431,22 @@ function buildDirectoryNode(actor: MessengerActor, snap: Record<string, any>, po
     list.push(item);
   };
 
-  if (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'staff') {
+  if (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'staff' || actor.role === 'head_teacher') {
     pushItem({
       uid: 'school_admin_desk',
       recordId: 'school_admin_desk',
-      nameBn: String(snap.settings?.nameBn || 'স্কুল অ্যাডমিন'),
+      nameBn: String(snap.settings?.nameBn || 'স্কুল প্রশাসন'),
       nameEn: String(snap.settings?.nameEn || 'School Admin'),
       role: 'school_admin',
       designation: 'School Admin Desk',
     });
   }
 
+  let hasExplicitHeadTeacher = false;
   for (const t of snap.teachers || []) {
     const rt = String(t.roleType || 'teacher');
     if (rt === 'scanner') continue;
+    if (rt === 'head_teacher') hasExplicitHeadTeacher = true;
     const uid = String(t.ownerUid || (rt === 'parent' ? `cred_parent_${t.id}` : `cred_${rt}_${t.id}`));
     pushItem({
       uid,
@@ -454,6 +456,17 @@ function buildDirectoryNode(actor: MessengerActor, snap: Record<string, any>, po
       role: rt,
       designation: String(t.designationBn || t.designationEn || rt),
       assignedClasses: Array.isArray(t.assignedClasses) ? t.assignedClasses : [],
+    });
+  }
+
+  if (!hasExplicitHeadTeacher && ['parent', 'teacher', 'student', 'school_admin', 'super_admin'].includes(actor.role)) {
+    pushItem({
+      uid: 'head_teacher_desk',
+      recordId: 'head_teacher_desk',
+      nameBn: String(snap.settings?.headTeacherNameBn || 'প্রধান শিক্ষক'),
+      nameEn: String(snap.settings?.headTeacherNameEn || 'Head Teacher'),
+      role: 'head_teacher',
+      designation: 'Head Teacher Desk',
     });
   }
 
@@ -471,16 +484,22 @@ function buildDirectoryNode(actor: MessengerActor, snap: Record<string, any>, po
       roll: String(s.roll || ''),
       studentCode: String(s.studentCode || ''),
     });
-    if (s.parentUid || s.guardianName) {
+    if (s.parentUid || s.guardianName || s.guardianPhone || s.id) {
       const parUid = String(s.parentUid || `cred_parent_parent_${s.id}`);
+      const stuNameBn = String(s.nameBn || s.nameEn || 'শিক্ষার্থী');
+      const stuNameEn = String(s.nameEn || s.nameBn || 'Student');
       pushItem({
         uid: parUid,
         recordId: `parent_${s.id}`,
-        nameBn: `${String(s.guardianName || 'অভিভাবক')} (${String(s.nameBn || s.nameEn || '')})`,
-        nameEn: `${String(s.guardianName || 'Parent')} (${String(s.nameEn || s.nameBn || '')})`,
+        nameBn: `${String(s.guardianName || `${stuNameBn}-এর অভিভাবক`)} (${stuNameBn})`,
+        nameEn: `${String(s.guardianName || `${stuNameEn}'s Guardian`)} (${stuNameEn})`,
         role: 'parent',
         studentId: String(s.id || ''),
+        studentNameBn: stuNameBn,
+        studentNameEn: stuNameEn,
         className: String(s.className || ''),
+        section: String(s.section || ''),
+        roll: String(s.roll || ''),
       });
     }
   }
@@ -720,7 +739,12 @@ export function registerCentralMessengerRoutes(deps: ServerMessengerDeps): void 
     const policy = resolveSchoolPolicyNode(snap.settings);
     const aliases = new Set(getActorAliases(actor));
     const isAdmin = ADMIN_ROLES.has(actor.role) || actor.isPrimarySuperAdmin;
-    if (isAdmin) aliases.add('school_admin_desk');
+    if (actor.role === 'school_admin' || actor.role === 'super_admin' || actor.role === 'head_teacher') {
+      aliases.add('school_admin_desk');
+    }
+    if (actor.role === 'head_teacher' || actor.role === 'super_admin') {
+      aliases.add('head_teacher_desk');
+    }
 
     const conversations = (snap.conversations || []).filter((c: Record<string, any>) => {
       const parts = Array.isArray(c.participantUids) ? c.participantUids : [];
@@ -1044,6 +1068,12 @@ export function registerCentralMessengerRoutes(deps: ServerMessengerDeps): void 
     const policy = resolveSchoolPolicyNode(snap.settings);
     const aliases = new Set(getActorAliases(actor));
     const isAdmin = ADMIN_ROLES.has(actor.role) || actor.isPrimarySuperAdmin;
+    if (actor.role === 'school_admin' || actor.role === 'super_admin' || actor.role === 'head_teacher') {
+      aliases.add('school_admin_desk');
+    }
+    if (actor.role === 'head_teacher' || actor.role === 'super_admin') {
+      aliases.add('head_teacher_desk');
+    }
     const nowIso = new Date().toISOString();
     const clientMessageId = safeId(body.clientMessageId || `cm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, 'cm');
     const eventTime = typeof body.clientCreatedAt === 'string' && body.clientCreatedAt ? body.clientCreatedAt : nowIso;
@@ -1552,8 +1582,8 @@ export function registerCentralMessengerRoutes(deps: ServerMessengerDeps): void 
       res.status(400).json({ error: 'targetUid required.' });
       return;
     }
-    if (targetUid === 'school_admin_desk' || targetUid === 'school_system') {
-      res.status(400).json({ error: 'Official School Admin & System Alerts cannot be blocked.' });
+    if (targetUid === 'school_admin_desk' || targetUid === 'head_teacher_desk' || targetUid === 'school_system') {
+      res.status(400).json({ error: 'Official School Admin, Head Teacher & System Alerts cannot be blocked.' });
       return;
     }
     const nowIso = new Date().toISOString();
@@ -1586,7 +1616,7 @@ export function registerCentralMessengerRoutes(deps: ServerMessengerDeps): void 
     res.json({ ok: true, blockedUsers: blockedUsers.filter((b: Record<string, any>) => b.blockerUid === actor.uid) });
   });
 
-  // 8. Sound & Mute Preferences
+  // 8. Sound, Chat Settings, Theme & Mute Preferences
   app.post('/api/central-messenger/preferences', async (req: Request, res: Response) => {
     const snap = readPortalSnapshot();
     const actor = await resolveMessengerActorNode(req, deps, snap);
@@ -1597,16 +1627,24 @@ export function registerCentralMessengerRoutes(deps: ServerMessengerDeps): void 
     const body = (req.body || {}) as Record<string, any>;
     const nowIso = new Date().toISOString();
     const prefs = [...(snap.notificationPreferences || [])];
+    const existingPref = prefs.find((p: Record<string, any>) => p.uid === actor.uid || p.id === actor.uid) || {};
     const prefDoc = {
       id: actor.uid,
       uid: actor.uid,
-      soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : true,
+      soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : (existingPref.soundEnabled ?? true),
       soundPreset: ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'].includes(String(body.soundPreset))
         ? String(body.soundPreset)
-        : 'default_chime',
-      volume: Math.max(0, Math.min(1, Number(body.volume ?? 0.75))),
-      muteAll: Boolean(body.muteAll),
-      mutedCategories: Array.isArray(body.mutedCategories) ? body.mutedCategories.map((c: unknown) => String(c)).slice(0, 30) : [],
+        : (existingPref.soundPreset || 'default_chime'),
+      volume: Math.max(0, Math.min(1, Number(body.volume ?? existingPref.volume ?? 0.75))),
+      muteAll: body.muteAll !== undefined ? Boolean(body.muteAll) : Boolean(existingPref.muteAll),
+      mutedCategories: Array.isArray(body.mutedCategories)
+        ? body.mutedCategories.map((c: unknown) => String(c)).slice(0, 30)
+        : (Array.isArray(existingPref.mutedCategories) ? existingPref.mutedCategories : []),
+      themeMode: ['auto', 'light', 'dark'].includes(String(body.themeMode)) ? String(body.themeMode) : (existingPref.themeMode || 'auto'),
+      themeColor: ['emerald', 'blue', 'indigo', 'teal', 'rose'].includes(String(body.themeColor)) ? String(body.themeColor) : (existingPref.themeColor || 'emerald'),
+      enterToSend: body.enterToSend !== undefined ? Boolean(body.enterToSend) : (existingPref.enterToSend ?? false),
+      fontSize: ['sm', 'md', 'lg'].includes(String(body.fontSize)) ? String(body.fontSize) : (existingPref.fontSize || 'md'),
+      showPopups: body.showPopups !== undefined ? Boolean(body.showPopups) : (existingPref.showPopups ?? true),
       updatedAt: nowIso,
     };
     const pIdx = prefs.findIndex((p: Record<string, any>) => p.uid === actor.uid || p.id === actor.uid);

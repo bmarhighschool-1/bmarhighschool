@@ -18,6 +18,7 @@ import {
   Sun,
   Library,
   MessageCircle,
+  HardDrive,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
@@ -35,6 +36,7 @@ export type WorkspaceTab =
   | 'finance'
   | 'bannersNotices'
   | 'settings'
+  | 'databaseManagement'
   | 'library'
   | 'myPortal';
 
@@ -139,6 +141,12 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       visible:
         hasPermission(user, settings, 'settings_manage') ||
         hasPermission(user, settings, 'system_settings'),
+    },
+    {
+      id: 'databaseManagement',
+      label: lang === 'bn' ? 'লোকাল ব্যাকআপ ও ডেটাবেজ' : 'Local Backup & DB',
+      icon: <HardDrive className="w-4 h-4" />,
+      visible: user.role === 'super_admin' || user.role === 'school_admin',
     },
     {
       id: 'library',

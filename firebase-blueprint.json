@@ -877,6 +877,26 @@
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["messageTypeKey", "category", "channel", "recipientName", "bodyPreview", "status", "eventTime", "serverSyncTime", "retryCount", "createdAt", "updatedAt"]
+    },
+    "DeletionHistoryRecord": {
+      "title": "DeletionHistoryRecord",
+      "description": "Immutable record of Year-Month database purge verified after local backup.",
+      "type": "object",
+      "properties": {
+        "targetYear": { "type": "string", "maxLength": 10 },
+        "targetMonth": { "type": "string", "maxLength": 10 },
+        "totalDeleted": { "type": "number" },
+        "deletedCounts": { "type": "object" },
+        "cloudinaryDestroyed": { "type": "number" },
+        "backupFileName": { "type": "string", "maxLength": 240 },
+        "backupSha256": { "type": "string", "maxLength": 128 },
+        "backupSizeBytes": { "type": "number" },
+        "deletedByUid": { "type": "string", "maxLength": 128 },
+        "deletedByEmail": { "type": "string", "maxLength": 200 },
+        "deletedByRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["targetYear", "targetMonth", "totalDeleted", "backupFileName", "backupSha256", "deletedByUid", "deletedByRole", "createdAt"]
     }
   },
   "firestore": {
@@ -1027,6 +1047,10 @@
     "/message_delivery_logs/{logId}": {
       "schema": { "$ref": "#/entities/MessageDeliveryLog" },
       "description": "Delivery status and retry logs for automated and manual dispatches."
+    },
+    "/deletion_history/{historyId}": {
+      "schema": { "$ref": "#/entities/DeletionHistoryRecord" },
+      "description": "Immutable history of Year-Month database deletions backed up locally first."
     }
   }
 }

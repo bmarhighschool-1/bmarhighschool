@@ -791,6 +791,9 @@ export interface UserNotificationItem {
   createdAt: string;
 }
 
+export type MessengerThemeMode = 'auto' | 'light' | 'dark';
+export type MessengerThemeColor = 'emerald' | 'blue' | 'indigo' | 'teal' | 'rose';
+
 export interface NotificationPreferenceDoc {
   uid: string;
   soundEnabled: boolean;
@@ -801,6 +804,11 @@ export interface NotificationPreferenceDoc {
   muteAllUntil?: string;
   mutedCategories?: string[];
   categorySoundEnabled?: Record<string, boolean>;
+  themeMode?: MessengerThemeMode;
+  themeColor?: MessengerThemeColor;
+  enterToSend?: boolean;
+  fontSize?: 'sm' | 'md' | 'lg';
+  showPopups?: boolean;
   updatedAt?: string;
 }
 
@@ -877,6 +885,8 @@ export interface MessengerDirectoryUser {
   roll?: string;
   studentCode?: string;
   studentId?: string;
+  studentNameBn?: string;
+  studentNameEn?: string;
   assignedClasses?: string[];
 }
 
@@ -905,4 +915,103 @@ export interface CentralMessengerBootstrapResponse {
   categoryUnreadCounts: Record<string, number>;
   syncedAt: string;
 }
+
+export interface LocalBackupFolderMeta {
+  folderName: string;
+  selectedAt: string;
+  autoDailyEnabled: boolean;
+  lastDailyBackupDate?: string;
+  lastBackupFileName?: string;
+  lastBackupYear?: string;
+  lastBackupSizeBytes?: number;
+  lastBackupSha256?: string;
+  lastBackupAt?: string;
+  lastBackupSource?: 'manual' | 'auto_daily' | 'pre_restore' | 'pre_delete' | 'windows_service';
+}
+
+export interface LocalBackupManifest {
+  format: 'school-local-backup-v1';
+  zeroCloudStorage: true;
+  year: string;
+  reason: 'manual' | 'auto_daily' | 'pre_restore' | 'pre_delete' | 'windows_service';
+  dhakaDate: string;
+  dhakaTime: string;
+  exportedAt: string;
+  exportedBy: string;
+  schoolNameEn?: string;
+  schoolNameBn?: string;
+  counts: Record<string, number>;
+  totalRecords: number;
+  mediaTotal: number;
+  mediaDownloaded: number;
+  mediaFailed: number;
+  mediaWarnings?: string[];
+}
+
+export interface LocalZipBackupEntry {
+  year: string;
+  fileName: string;
+  sizeBytes: number;
+  lastModified: number;
+  manifest: LocalBackupManifest | null;
+  fileHandle?: FileSystemFileHandle;
+}
+
+export interface DeletePreviewModuleItem {
+  key: string;
+  labelBn: string;
+  labelEn: string;
+  collection: string;
+  matchedCount: number;
+  totalCount: number;
+}
+
+export interface DeletePreviewSummary {
+  ok: boolean;
+  year: string;
+  month: string;
+  firestoreConnected: boolean;
+  totalMatchedRecords: number;
+  matchedMediaCount: number;
+  modules: DeletePreviewModuleItem[];
+  protectedNotice: {
+    bn: string;
+    en: string;
+  };
+}
+
+export interface DeletionHistoryRecord {
+  id: string;
+  targetYear: string;
+  targetMonth: string;
+  totalDeleted: number;
+  deletedCounts: Record<string, number>;
+  cloudinaryDestroyed?: number;
+  backupFileName: string;
+  backupSha256: string;
+  backupSizeBytes?: number;
+  deletedByUid: string;
+  deletedByEmail?: string;
+  deletedByRole: string;
+  createdAt: string;
+}
+
+export interface WindowsBackupAgentSummary {
+  id: string;
+  label: string;
+  active: boolean;
+  createdAt: string;
+  lastUsedAt?: string;
+  createdByEmail?: string;
+}
+
+export interface WindowsLocalAgentStatus {
+  running: boolean;
+  backupDir?: string;
+  lastBackupDate?: string;
+  lastBackupFile?: string;
+  lastCheckedAt?: string;
+  version?: string;
+}
+
 

@@ -43,6 +43,7 @@ import {
   registerCentralMessengerRoutes,
   validateNodeTextOnlyPayload,
 } from './serverMessengerRoutes.ts';
+import { registerLocalBackupRoutes } from './serverLocalBackupRoutes.ts';
 
 dotenv.config();
 
@@ -7187,6 +7188,18 @@ async function startServer(): Promise<void> {
     buildNodeRuntimeEnv,
     getEffectiveIntegrations,
     ensureServerVapidKeys,
+  });
+
+  registerLocalBackupRoutes({
+    app,
+    runtimeDir: RUNTIME_DIR,
+    readPortalSnapshot: () => readPortalSnapshot() as Record<string, any>,
+    writePortalSnapshot: (next) => writePortalSnapshot(next as PortalSnapshot),
+    verifyPortalToken,
+    verifyStaffOrAdmin,
+    readPortalCredentials,
+    verifyPortalPassword,
+    buildNodeRuntimeEnv,
   });
 
   app.all('/api/*', (req: Request, res: Response) => {
