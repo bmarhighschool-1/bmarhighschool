@@ -4,6 +4,7 @@ import {
   recordGateScanNotificationsCf,
   validateTextOnlyServer,
 } from '../_lib/centralMessengerCf.js';
+import { handleLocalBackupCf } from '../_lib/localBackupCf.js';
 
 interface KVNamespaceLike {
   get(key: string): Promise<string | null>;
@@ -3268,7 +3269,24 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true, id: docId });
   }
 
-  // 25. Central Messenger & Unified Push Token Routes
+  // 25. Local Computer Backup, Restore, and Year-Month Delete Routes
+  if (route.startsWith('/admin/local-backup')) {
+    const lbResp = await handleLocalBackupCf({
+      request,
+      env,
+      route,
+      method,
+      snap: await readPortalSnapshot(env),
+      writeSnap: (next: unknown) => writePortalSnapshot(env, next as PortalSnapshot),
+      verifyPortalToken,
+      verifyAdminOrSuper,
+      readPortalCredentials,
+      verifyPortalPassword,
+    });
+    if (lbResp) return lbResp;
+  }
+
+  // 26. Central Messenger & Unified Push Token Routes
   const cmResponse = await handleCentralMessengerCf({
     request,
     env,

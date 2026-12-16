@@ -163,7 +163,7 @@ function resolveSchoolPolicy(settings = {}) {
     ? settings.notificationPolicy
     : {};
   return {
-    allowStudentToStudent: np.allowStudentToStudent !== undefined ? Boolean(np.allowStudentToStudent) : false,
+    allowStudentToStudent: np.allowStudentToStudent !== undefined ? Boolean(np.allowStudentToStudent) : true,
     allowStudentToTeacher: np.allowStudentToTeacher !== undefined ? Boolean(np.allowStudentToTeacher) : true,
     allowParentToTeacher: np.allowParentToTeacher !== undefined ? Boolean(np.allowParentToTeacher) : true,
     allowTeacherClassBroadcastParentCopy:
@@ -614,21 +614,23 @@ function buildDirectoryCf(actor, snap, policy) {
     list.push(item);
   };
 
-  // School Admin virtual mailbox for parent/teacher direct admin inquiries
-  if (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'staff') {
+  // School Admin & Head Teacher virtual mailboxes so Parent/Teacher/Admin routing never fails
+  if (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'staff' || actor.role === 'head_teacher') {
     pushEntry({
       uid: 'school_admin_desk',
       recordId: 'school_admin_desk',
-      nameBn: String(snap.settings?.nameBn || 'স্কুল অ্যাডমিন'),
+      nameBn: String(snap.settings?.nameBn || 'স্কুল প্রশাসন'),
       nameEn: String(snap.settings?.nameEn || 'School Admin'),
       role: 'school_admin',
       designation: 'School Admin Desk',
     });
   }
 
+  let hasExplicitHeadTeacher = false;
   for (const t of snap.teachers || []) {
     const rType = String(t.roleType || 'teacher');
     if (rType === 'scanner') continue;
+    if (rType === 'head_teacher') hasExplicitHeadTeacher = true;
     const uid = String(t.ownerUid || (rType === 'parent' ? `cred_parent_${t.id}` : `cred_${rType}_${t.id}`));
     pushEntry({
       uid,
@@ -638,6 +640,17 @@ function buildDirectoryCf(actor, snap, policy) {
       role: rType,
       designation: String(t.designationBn || t.designationEn || rType),
       assignedClasses: Array.isArray(t.assignedClasses) ? t.assignedClasses : [],
+    });
+  }
+
+  if (!hasExplicitHeadTeacher && (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'student' || actor.role === 'school_admin' || actor.role === 'super_admin')) {
+    pushEntry({
+      uid: 'head_teacher_desk',
+      recordId: 'head_teacher_desk',
+      nameBn: String(snap.settings?.headTeacherNameBn || 'প্রধান শিক্ষক'),
+      nameEn: String(snap.settings?.headTeacherNameEn || 'Head Teacher'),
+      role: 'head_teacher',
+      designation: 'Head Teacher Desk',
     });
   }
 
@@ -655,16 +668,22 @@ function buildDirectoryCf(actor, snap, policy) {
       roll: String(s.roll || ''),
       studentCode: String(s.studentCode || ''),
     });
-    if (s.parentUid || s.guardianName) {
+    if (s.parentUid || s.guardianName || s.guardianPhone || s.id) {
       const parUid = String(s.parentUid || `cred_parent_parent_${s.id}`);
+      const stuNameBn = String(s.nameBn || s.nameEn || 'শিক্ষার্থী');
+      const stuNameEn = String(s.nameEn || s.nameBn || 'Student');
       pushEntry({
         uid: parUid,
         recordId: `parent_${s.id}`,
-        nameBn: `${String(s.guardianName || 'অভিভাবক')} (${String(s.nameBn || s.nameEn || '')})`,
-        nameEn: `${String(s.guardianName || 'Parent')} (${String(s.nameEn || s.nameBn || '')})`,
+        nameBn: `${String(s.guardianName || `${stuNameBn}-এর অভিভাবক`)} (${stuNameBn})`,
+        nameEn: `${String(s.guardianName || `${stuNameEn}'s Guardian`)} (${stuNameEn})`,
         role: 'parent',
         studentId: String(s.id || ''),
+        studentNameBn: stuNameBn,
+        studentNameEn: stuNameEn,
         className: String(s.className || ''),
+        section: String(s.section || ''),
+        roll: String(s.roll || ''),
       });
     }
   }
@@ -1017,7 +1036,12 @@ export async function handleCentralMessengerCf({
   const policy = resolveSchoolPolicy(snap.settings);
   const actorAliases = new Set(getActorAliases(actor));
   const isAdmin = ADMIN_ROLES_SET.has(actor.role) || Boolean(actor.isPrimarySuperAdmin);
-  if (isAdmin) actorAliases.add('school_admin_desk');
+  if (actor.role === 'school_admin' || actor.role === 'super_admin' || actor.role === 'head_teacher') {
+    actorAliases.add('school_admin_desk');
+  }
+  if (actor.role === 'head_teacher' || actor.role === 'super_admin') {
+    actorAliases.add('head_teacher_desk');
+  }
 
   let body = {};
   if (method === 'POST' || method === 'DELETE') {
@@ -1742,8 +1766,8 @@ export async function handleCentralMessengerCf({
     const targetUid = String(body.targetUid || '').trim();
     const unblock = Boolean(body.unblock);
     if (!targetUid) return jsonResp({ error: 'targetUid required.' }, 400);
-    if (targetUid === 'school_admin_desk' || targetUid === 'school_system') {
-      return jsonResp({ error: 'Official School Admin & System Alerts cannot be blocked.' }, 400);
+    if (targetUid === 'school_admin_desk' || targetUid === 'head_teacher_desk' || targetUid === 'school_system') {
+      return jsonResp({ error: 'Official School Admin, Head Teacher & System Alerts cannot be blocked.' }, 400);
     }
 
     const nowIso = new Date().toISOString();
@@ -1776,20 +1800,28 @@ export async function handleCentralMessengerCf({
     return jsonResp({ ok: true, blockedUsers: blockedUsers.filter((b) => b.blockerUid === actor.uid) });
   }
 
-  // 8. POST /central-messenger/preferences (Sound Settings & Mute Preferences)
+  // 8. POST /central-messenger/preferences (Sound Settings, Chat Settings, Theme & Mute Preferences)
   if (method === 'POST' && route === '/central-messenger/preferences') {
     const nowIso = new Date().toISOString();
     const prefs = [...(snap.notificationPreferences || [])];
+    const existingPref = prefs.find((p) => p.uid === actor.uid || p.id === actor.uid) || {};
     const prefDoc = {
       id: actor.uid,
       uid: actor.uid,
-      soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : true,
+      soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : (existingPref.soundEnabled ?? true),
       soundPreset: ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'].includes(String(body.soundPreset))
         ? String(body.soundPreset)
-        : 'default_chime',
-      volume: Math.max(0, Math.min(1, Number(body.volume ?? 0.75))),
-      muteAll: Boolean(body.muteAll),
-      mutedCategories: Array.isArray(body.mutedCategories) ? body.mutedCategories.map((c) => String(c)).slice(0, 30) : [],
+        : (existingPref.soundPreset || 'default_chime'),
+      volume: Math.max(0, Math.min(1, Number(body.volume ?? existingPref.volume ?? 0.75))),
+      muteAll: body.muteAll !== undefined ? Boolean(body.muteAll) : Boolean(existingPref.muteAll),
+      mutedCategories: Array.isArray(body.mutedCategories)
+        ? body.mutedCategories.map((c) => String(c)).slice(0, 30)
+        : (Array.isArray(existingPref.mutedCategories) ? existingPref.mutedCategories : []),
+      themeMode: ['auto', 'light', 'dark'].includes(String(body.themeMode)) ? String(body.themeMode) : (existingPref.themeMode || 'auto'),
+      themeColor: ['emerald', 'blue', 'indigo', 'teal', 'rose'].includes(String(body.themeColor)) ? String(body.themeColor) : (existingPref.themeColor || 'emerald'),
+      enterToSend: body.enterToSend !== undefined ? Boolean(body.enterToSend) : (existingPref.enterToSend ?? false),
+      fontSize: ['sm', 'md', 'lg'].includes(String(body.fontSize)) ? String(body.fontSize) : (existingPref.fontSize || 'md'),
+      showPopups: body.showPopups !== undefined ? Boolean(body.showPopups) : (existingPref.showPopups ?? true),
       updatedAt: nowIso,
     };
     const pIdx = prefs.findIndex((p) => p.uid === actor.uid || p.id === actor.uid);
