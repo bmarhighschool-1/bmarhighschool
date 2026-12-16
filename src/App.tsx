@@ -2179,9 +2179,12 @@ function SchoolAppContent() {
           } else if (item.kind === 'banner_delete') {
             batch.delete(doc(db, 'home_banners', item.docId));
           } else if (item.kind === 'settings_upsert') {
+            const sanitizedSettings = Object.fromEntries(
+              Object.entries(cleanBase).filter(([, v]) => v !== undefined)
+            );
             batch.set(
               doc(db, 'school_settings', 'main'),
-              { ...cleanBase, updatedBy: firebaseUser.uid, updatedAt: now },
+              { ...sanitizedSettings, updatedBy: firebaseUser.uid, updatedAt: now },
               { merge: true }
             );
           } else if (item.kind === 'student_messenger_update') {

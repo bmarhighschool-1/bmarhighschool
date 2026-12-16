@@ -52,7 +52,7 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
   const [livePageUsername, setLivePageUsername] = useState('');
   const [pushBusy, setPushBusy] = useState(false);
   const [checkingStatus, setCheckingStatus] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [missingPageWarn, setMissingPageWarn] = useState(false);
   const awaitingReturnRef = useRef(false);
@@ -95,15 +95,16 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
           if (res.pageUsername) setLivePageUsername(res.pageUsername);
           setLiveConnected(Boolean(res.connected || initialConnected));
           if (!silent) {
-            setStatusMsg(
-              res.connected
+            setStatusMsg({
+              ok: Boolean(res.connected),
+              text: res.connected
                 ? lang === 'bn'
                   ? 'Facebook Messenger সফলভাবে Connect অবস্থায় আছে!'
                   : 'Facebook Messenger is connected!'
                 : lang === 'bn'
                   ? `এখনও Messenger Connect পাওয়া যায়নি। Messenger-এ "${prefillText}" লিখে Send করুন, তারপর আবার যাচাই করুন।`
-                  : `Not connected yet. Send "${prefillText}" in Messenger, then check again.`
-            );
+                  : `Not connected yet. Send "${prefillText}" in Messenger, then check again.`,
+            });
           }
           if (res.connected) {
             await onRefresh?.();
@@ -143,19 +144,23 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
         serverVapidPublicKey,
       });
       if (res.ok) {
-        setStatusMsg(
-          lang === 'bn'
-            ? 'Push নোটিফিকেশন সফলভাবে চালু হয়েছে!'
-            : 'Push notifications enabled!'
-        );
+        setStatusMsg({
+          ok: true,
+          text:
+            lang === 'bn'
+              ? 'Push নোটিফিকেশন সফলভাবে চালু হয়েছে!'
+              : 'Push notifications enabled!',
+        });
         await onRefresh?.();
       } else {
-        setStatusMsg(
-          res.error ||
+        setStatusMsg({
+          ok: false,
+          text:
+            res.error ||
             (lang === 'bn'
               ? 'Push নোটিফিকেশন চালু করা যায়নি।'
-              : 'Could not enable push notifications.')
-        );
+              : 'Could not enable push notifications.'),
+        });
       }
     } finally {
       setPushBusy(false);
@@ -302,8 +307,14 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
       )}
 
       {statusMsg && (
-        <p className="text-[11px] text-emerald-700 dark:text-emerald-300 leading-relaxed">
-          {statusMsg}
+        <p
+          className={`text-[11px] leading-relaxed ${
+            statusMsg.ok
+              ? 'text-emerald-700 dark:text-emerald-300'
+              : 'text-rose-600 dark:text-rose-400 font-medium'
+          }`}
+        >
+          {statusMsg.text}
         </p>
       )}
     </div>

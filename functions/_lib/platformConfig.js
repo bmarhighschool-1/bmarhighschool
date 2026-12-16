@@ -1,10 +1,61 @@
 import {
+  decryptKvJson,
+  encryptKvJson,
   isSuperAdminEmailConfigured,
   readEnv,
   readKvStoredIntegrations,
   resolveActiveFirebaseConfigWithKV,
   resolveMessengerEnvWithKV,
 } from './messengerCore.js';
+
+const KV_AUTO_VAPID_KEY = 'sms:auto_vapid:enc';
+
+function toBase64UrlBytes(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function ensureAutoVapidKeysWithKV(env = {}) {
+  if (!env?.SCHOOL_KV) return null;
+  try {
+    const raw = await env.SCHOOL_KV.get(KV_AUTO_VAPID_KEY);
+    const existing = await decryptKvJson(env, raw, null);
+    if (
+      existing &&
+      typeof existing.publicKey === 'string' &&
+      existing.publicKey.length >= 60 &&
+      typeof existing.privateKey === 'string' &&
+      existing.privateKey.length >= 30
+    ) {
+      return existing;
+    }
+  } catch {
+    // Regenerate below
+  }
+
+  try {
+    const keyPair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+    const jwkPriv = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
+    const publicKey = toBase64UrlBytes(rawPub);
+    const privateKey = typeof jwkPriv?.d === 'string' ? jwkPriv.d.trim() : '';
+    if (!publicKey || !privateKey) return null;
+    const rec = {
+      publicKey,
+      privateKey,
+      createdAt: new Date().toISOString(),
+    };
+    await env.SCHOOL_KV.put(KV_AUTO_VAPID_KEY, await encryptKvJson(env, rec));
+    return rec;
+  } catch {
+    return null;
+  }
+}
 
 export const ALLOWED_CLOUDINARY_FOLDERS = new Set([
   'school/banners',
@@ -47,7 +98,7 @@ export async function resolvePlatformIntegrationsWithKV(env = {}) {
   const whatsappPhoneNumberId =
     stored.whatsappPhoneNumberId || readEnv(env, 'WHATSAPP_PHONE_NUMBER_ID');
 
-  const vapidPublicKey =
+  let vapidPublicKey =
     stored.vapidPublicKey ||
     readEnv(
       env,
@@ -58,7 +109,14 @@ export async function resolvePlatformIntegrationsWithKV(env = {}) {
       'FIREBASE_PUSH_VAPID_KEY',
       'VITE_FIREBASE_PUSH_VAPID_KEY'
     );
-  const vapidPrivateKey = readEnv(env, 'VAPID_PRIVATE_KEY') || stored.vapidPrivateKey || '';
+  let vapidPrivateKey = readEnv(env, 'VAPID_PRIVATE_KEY') || stored.vapidPrivateKey || '';
+  if (!vapidPublicKey && !vapidPrivateKey && env?.SCHOOL_KV) {
+    const autoVapid = await ensureAutoVapidKeysWithKV(env);
+    if (autoVapid) {
+      vapidPublicKey = autoVapid.publicKey;
+      vapidPrivateKey = autoVapid.privateKey;
+    }
+  }
   const fcmServerKey = readEnv(env, 'FCM_SERVER_KEY') || stored.fcmServerKey || '';
 
   const fbCfg = activeFb.config || {

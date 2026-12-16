@@ -70,6 +70,7 @@ import {
   DEFAULT_SCHOOL_CLASSES,
   DEFAULT_WHATSAPP_TEMPLATES,
   getConfiguredSubjectsEntry,
+  getDefaultNotificationPolicy,
   getSchoolClassOptions,
   STANDARD_SCHOOL_SUBJECTS,
   WHATSAPP_TEMPLATE_META,
@@ -103,6 +104,27 @@ import {
   type UserRole,
   type WhatsAppTemplates,
 } from '../../types/school';
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v !== undefined) {
+          out[k] = stripUndefinedDeep(v);
+        }
+      }
+      return out as T;
+    }
+  }
+  return value;
+}
 
 interface PortalCredentialSummary {
   key: string;
@@ -852,7 +874,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           acc[cleanCls] = cleanSubjects;
           return acc;
         }, {}),
-      notificationPolicy: form.notificationPolicy ?? settings.notificationPolicy,
+      notificationPolicy: stripUndefinedDeep(
+        form.notificationPolicy ?? settings.notificationPolicy ?? getDefaultNotificationPolicy()
+      ),
     };
     if (canManageSystem) {
       base.rolePermissions = overridePermissions?.rolePermissions ?? form.rolePermissions ?? {};
@@ -864,7 +888,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         base.userPermissionOverrides = settings.userPermissionOverrides;
       }
     }
-    return base;
+    return stripUndefinedDeep(base);
   };
 
   const handleSaveCentralPolicy = async (nextPolicy: SchoolNotificationPolicy) => {
@@ -928,8 +952,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         targetId: 'main',
         summary: 'Updated Central Messenger & Notification Policy and bilingual templates',
         actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
+        actorEmail: user.email || '',
+        actorRole: user.role || 'school_admin',
         createdAt: now,
       });
       await batch.commit();
@@ -985,8 +1009,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           targetId: 'main',
           summary: 'Updated role or user-level permission matrix',
           actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
+          actorEmail: user.email || '',
+          actorRole: user.role || 'school_admin',
           createdAt: now,
         });
         await batch.commit();
@@ -1000,14 +1024,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             : 'Permissions saved successfully.'),
       });
     } catch (err) {
-      if (portalToken) {
-        setStatusMessage({
-          ok: false,
-          text: err instanceof Error ? err.message : 'Failed to save permissions.',
-        });
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'school_settings/main');
-      }
+      console.error('Save permissions failed:', err);
+      setStatusMessage({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to save permissions.',
+      });
     } finally {
       setSaving(false);
     }
@@ -1059,8 +1080,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         targetId: 'main',
         summary: 'Updated school profile and academic settings',
         actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
+        actorEmail: user.email || '',
+        actorRole: user.role || 'school_admin',
         createdAt: now,
       });
       await batch.commit();
@@ -1069,14 +1090,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         text: lang === 'bn' ? 'স্কুল সেটিংস সংরক্ষিত হয়েছে।' : 'School settings saved.',
       });
     } catch (err) {
-      if (portalToken) {
-        setStatusMessage({
-          ok: false,
-          text: err instanceof Error ? err.message : 'Failed to save school settings.',
-        });
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'school_settings/main');
-      }
+      console.error('Save school settings failed:', err);
+      setStatusMessage({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : lang === 'bn'
+              ? 'স্কুল সেটিংস সংরক্ষণ করা যায়নি।'
+              : 'Failed to save school settings.',
+      });
     } finally {
       setSaving(false);
     }
@@ -4414,14 +4437,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </span>
             </label>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-            >
-              <Save className="w-4 h-4" />
-              {saving ? '...' : t('saveSettings')}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {statusMessage && (
+                <span
+                  className={`text-xs font-medium ${
+                    statusMessage.ok
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {statusMessage.text}
+                </span>
+              )}
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {saving ? '...' : t('saveSettings')}
+              </button>
+            </div>
           </div>
         </form>
       )}

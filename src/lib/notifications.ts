@@ -94,6 +94,39 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function waitForSwActive(reg: ServiceWorkerRegistration, timeoutMs = 8000): Promise<void> {
+  if (reg.active) return Promise.resolve();
+  const worker = reg.installing || reg.waiting;
+  if (!worker) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      worker.removeEventListener('statechange', onState);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onState = () => {
+      if (worker.state === 'activated' || worker.state === 'redundant') {
+        done();
+      }
+    };
+    const timer = window.setTimeout(done, timeoutMs);
+    worker.addEventListener('statechange', onState);
+  });
+}
+
+function sameApplicationServerKey(existingKeyBuf: ArrayBuffer | null | undefined, targetBytes: Uint8Array): boolean {
+  if (!existingKeyBuf) return false;
+  const existing = new Uint8Array(existingKeyBuf);
+  if (existing.length !== targetBytes.length) return false;
+  for (let i = 0; i < existing.length; i += 1) {
+    if (existing[i] !== targetBytes[i]) return false;
+  }
+  return true;
+}
+
 export interface RegisterPushOptions {
   settings: SchoolSettings;
   user: UserAccount;
@@ -147,7 +180,7 @@ export async function registerPushForActiveUser({
     registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
       scope: '/firebase-cloud-messaging-push-scope',
     });
-    await navigator.serviceWorker.ready;
+    await waitForSwActive(registration);
   } catch (err) {
     return {
       ok: false,
@@ -193,6 +226,7 @@ export async function registerPushForActiveUser({
     (healthPushConfig?.vapidKey || '').trim() ||
     (buildPushCfg?.vapidKey || '').trim();
 
+  let lastPushErr = '';
   if ('PushManager' in window && registration && vapidKeyToUse) {
     const candidateKeys = Array.from(
       new Set(
@@ -209,22 +243,27 @@ export async function registerPushForActiveUser({
 
     for (const key of candidateKeys) {
       try {
+        const keyBytes = urlBase64ToUint8Array(key);
         let existingSub = await registration.pushManager.getSubscription();
+        if (existingSub && !sameApplicationServerKey(existingSub.options?.applicationServerKey, keyBytes)) {
+          await existingSub.unsubscribe().catch(() => {});
+          existingSub = null;
+        }
         if (!existingSub) {
           existingSub = await registration.pushManager.subscribe({
             userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(key) as BufferSource,
+            applicationServerKey: keyBytes as BufferSource,
           });
         }
         if (existingSub) {
           const jsonStr = JSON.stringify(existingSub.toJSON());
-          if (jsonStr && jsonStr.length <= 1000) {
+          if (jsonStr && jsonStr.length <= 1500) {
             collectedTokens.push(jsonStr);
             break;
           }
         }
-      } catch {
-        // Try next candidate VAPID key if format didn't match
+      } catch (err) {
+        lastPushErr = err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -282,17 +321,22 @@ export async function registerPushForActiveUser({
       if (fcmToken && !collectedTokens.includes(fcmToken)) {
         collectedTokens.push(fcmToken);
       }
-    } catch {
-      // Optional FCM config may be partial; Web Push subscription handles delivery
+    } catch (err) {
+      if (!lastPushErr) {
+        lastPushErr = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
   if (collectedTokens.length === 0) {
+    const reason = !vapidKeyToUse
+      ? 'No VAPID public key available from server (/api/health) or Settings.'
+      : lastPushErr || 'check VAPID configuration';
     return {
       ok: false,
       permission,
       tokensCount: 0,
-      error: 'Push subscription could not be created (check VAPID configuration).',
+      error: `Push subscription could not be created (${reason}).`,
     };
   }
 

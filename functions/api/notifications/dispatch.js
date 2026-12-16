@@ -37,7 +37,7 @@ function uint8ArrayToBase64Url(bytes) {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function createVapidJwt(audienceOrigin, subject, vapidPrivateKeyBase64Url) {
+async function createVapidJwt(audienceOrigin, subject, vapidPrivateKeyBase64Url, vapidPublicKeyBase64Url = '') {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = uint8ArrayToBase64Url(new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
   const payload = uint8ArrayToBase64Url(
@@ -53,13 +53,35 @@ async function createVapidJwt(audienceOrigin, subject, vapidPrivateKeyBase64Url)
   );
   const signingInput = `${header}.${payload}`;
   const rawKey = base64UrlToUint8Array(vapidPrivateKeyBase64Url);
-  const cryptoKey = await crypto.subtle.importKey(
-    'pkcs8',
-    rawKey.length === 32 ? wrapRawP256PrivateKeyToPkcs8(rawKey) : rawKey,
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign']
-  );
+  let cryptoKey;
+  if (rawKey.length === 32 && vapidPublicKeyBase64Url) {
+    const pubRaw = base64UrlToUint8Array(vapidPublicKeyBase64Url);
+    if (pubRaw.length === 65 && pubRaw[0] === 4) {
+      cryptoKey = await crypto.subtle.importKey(
+        'jwk',
+        {
+          kty: 'EC',
+          crv: 'P-256',
+          x: uint8ArrayToBase64Url(pubRaw.slice(1, 33)),
+          y: uint8ArrayToBase64Url(pubRaw.slice(33, 65)),
+          d: uint8ArrayToBase64Url(rawKey),
+          ext: true,
+        },
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['sign']
+      );
+    }
+  }
+  if (!cryptoKey) {
+    cryptoKey = await crypto.subtle.importKey(
+      'pkcs8',
+      rawKey.length === 32 ? wrapRawP256PrivateKeyToPkcs8(rawKey) : rawKey,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign']
+    );
+  }
   const sigBuf = await crypto.subtle.sign(
     { name: 'ECDSA', hash: { name: 'SHA-256' } },
     cryptoKey,
@@ -115,26 +137,28 @@ async function encryptWebPushPayload(subscriptionJson, plaintext, vapidPublicKey
   );
 
   const encoder = new TextEncoder();
-  const prkKey = await crypto.subtle.importKey('raw', authSecret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const prkInfo = new Uint8Array([
+  const authKey = await crypto.subtle.importKey('raw', authSecret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const prkKeyBytes = new Uint8Array(await crypto.subtle.sign('HMAC', authKey, sharedSecret));
+  const prkKey = await crypto.subtle.importKey('raw', prkKeyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const keyInfo = new Uint8Array([
     ...encoder.encode('WebPush: info\0'),
     ...p256dhBytes,
     ...ephemeralPubRaw,
+    1,
   ]);
-  const prkBits = new Uint8Array(await crypto.subtle.sign('HMAC', prkKey, prkInfo));
-
-  const ikmKey = await crypto.subtle.importKey('raw', sharedSecret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const ikm = new Uint8Array(await crypto.subtle.sign('HMAC', ikmKey, prkBits));
+  const ikm = new Uint8Array(await crypto.subtle.sign('HMAC', prkKey, keyInfo));
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const saltKey = await crypto.subtle.importKey('raw', salt, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const prkBytes = new Uint8Array(await crypto.subtle.sign('HMAC', saltKey, ikm));
+  const prk = await crypto.subtle.importKey('raw', prkBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const cekPrk = new Uint8Array(
-    await crypto.subtle.sign('HMAC', saltKey, new Uint8Array([...encoder.encode('Content-Encoding: aes128gcm\0'), 1]))
+    await crypto.subtle.sign('HMAC', prk, new Uint8Array([...encoder.encode('Content-Encoding: aes128gcm\0'), 1]))
   );
   const cek = cekPrk.slice(0, 16);
 
   const noncePrk = new Uint8Array(
-    await crypto.subtle.sign('HMAC', saltKey, new Uint8Array([...encoder.encode('Content-Encoding: nonce\0'), 1]))
+    await crypto.subtle.sign('HMAC', prk, new Uint8Array([...encoder.encode('Content-Encoding: nonce\0'), 1]))
   );
   const nonce = noncePrk.slice(0, 12);
 
@@ -184,7 +208,7 @@ async function sendWebPushToTokens(env, tokensRaw, { title, bodyText, url = '/',
         const sub = JSON.parse(entry);
         if (sub && typeof sub.endpoint === 'string' && sub.keys?.p256dh && sub.keys?.auth) {
           const origin = new URL(sub.endpoint).origin;
-          const jwt = await createVapidJwt(origin, vapidSubject, vapidPrivateKey);
+          const jwt = await createVapidJwt(origin, vapidSubject, vapidPrivateKey, vapidPublicKey);
           const { endpoint, body } = await encryptWebPushPayload(
             sub,
             JSON.stringify({
