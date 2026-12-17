@@ -1099,18 +1099,18 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <form onSubmit={handleCredSubmit} className="space-y-3.5 text-xs">
               <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
                 {lang === 'bn'
-                  ? 'Super Admin (superadmin@sajibmulla), প্রশাসক, শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Username / Email অথবা User ID এবং পাসওয়ার্ড দিয়ে প্রবেশ করুন।'
-                  : 'Sign in with your Username (e.g. superadmin@sajibmulla), Firebase Email, or assigned User ID and Password.'}
+                  ? 'Firebase Authentication-এ নির্ধারিত User ID (যেমন: TCH-101, STD-2026-001, PAR-2026-001), Email অথবা Username এবং পাসওয়ার্ড দিয়ে নিজ নিজ পোর্টালে প্রবেশ করুন।'
+                  : 'Sign in directly via Firebase Authentication using your assigned User ID (e.g. TCH-101, STD-2026-001, PAR-2026-001), Email, or Username and Password.'}
               </p>
               <div>
-                <label className="block mb-1 font-medium">Username / Email / User ID</label>
+                <label className="block mb-1 font-medium">User ID / Email / Username</label>
                 <input
                   required
                   type="text"
                   autoComplete="username"
                   value={credUserId}
                   onChange={(e) => setCredUserId(e.target.value)}
-                  placeholder="superadmin@sajibmulla / name@school.edu / TCH-101"
+                  placeholder="TCH-101 / STD-2026-001 / PAR-2026-001 / name@school.edu"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>

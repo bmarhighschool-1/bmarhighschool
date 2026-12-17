@@ -2676,39 +2676,31 @@ function SchoolAppContent() {
       return t('noInternetLogin');
     }
     const cleanId = identifier.trim();
-    try {
-      const resp = await fetch('/api/portal/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: cleanId, password }),
-      });
-      const data = (await resp.json()) as {
-        token?: string;
-        user?: UserAccount;
-        error?: string;
-      };
-      if (resp.ok && data.token && data.user) {
-        const nextSession = { token: data.token, user: data.user };
-        setPortalSession(nextSession);
-        try {
-          window.localStorage.setItem(PORTAL_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
-        } catch {
-          // Ignore storage error
-        }
-        const loaded = await fetchPortalData(data.token);
-        setActiveTab(getDefaultTabForUser(data.user, loaded?.settings || settingsRef.current));
-        setMode('workspace');
-        return null;
+    if (!cleanId || !password) {
+      return lang === 'bn'
+        ? 'অনুগ্রহ করে User ID / Email এবং পাসওয়ার্ড দিন।'
+        : 'Please enter your User ID / Email and password.';
+    }
+    if (!isFirebaseConfigured || !auth) {
+      return lang === 'bn'
+        ? 'Firebase কনফিগার করা হয়নি। প্রথমে System Config থেকে Firebase সেটআপ করুন।'
+        : 'Firebase is not configured yet. Configure Firebase in System Config first.';
+    }
+
+    const clearLegacyPortalSession = () => {
+      setPortalSession(null);
+      try {
+        window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
+      } catch {
+        // Ignore storage error
       }
+    };
+
+    try {
       const isUsernameAlias =
         cleanId.includes('@') && !cleanId.split('@')[1]?.includes('.');
 
       if (isUsernameAlias) {
-        if (!isFirebaseConfigured || !auth) {
-          return lang === 'bn'
-            ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages-এ Firebase যুক্ত করুন।'
-            : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
-        }
         const unameResp = await fetch('/api/auth/username-login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2727,71 +2719,58 @@ function SchoolAppContent() {
               : 'Invalid username or password.')
           );
         }
-        try {
-          await signInWithEmailAndPassword(auth, unameData.firebaseEmail, password);
-          setPortalSession(null);
-          setMode('workspace');
-          return null;
-        } catch (fbErr) {
-          return fbErr instanceof Error
-            ? fbErr.message
-            : lang === 'bn'
-              ? 'Firebase লগইন ব্যর্থ হয়েছে।'
-              : 'Firebase sign-in failed.';
-        }
+        await signInWithEmailAndPassword(auth, unameData.firebaseEmail, password);
+        clearLegacyPortalSession();
+        setMode('workspace');
+        return null;
       }
 
       const { email: normalizedFirebaseEmail } = normalizePortalIdentifierToEmail(cleanId);
-      if (normalizedFirebaseEmail) {
-        if (!isFirebaseConfigured || !auth) {
-          return lang === 'bn'
-            ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages-এ Firebase যুক্ত করুন।'
-            : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
-        }
-        try {
-          await signInWithEmailAndPassword(auth, normalizedFirebaseEmail, password);
-          setPortalSession(null);
-          setMode('workspace');
-          return null;
-        } catch (fbErr) {
-          const code = (fbErr as { code?: string })?.code || '';
-          if (
-            code === 'auth/invalid-credential' ||
-            code === 'auth/wrong-password' ||
-            code === 'auth/user-not-found' ||
-            code === 'auth/invalid-email'
-          ) {
-            return lang === 'bn'
-              ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
-              : 'Invalid Email/User ID or password.';
-          }
-          if (code === 'auth/too-many-requests') {
-            return lang === 'bn'
-              ? 'অনেকবার ভুল প্রচেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
-              : 'Too many attempts. Please wait and try again.';
-          }
-          if (code === 'auth/user-disabled') {
-            return lang === 'bn'
-              ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
-              : 'This account has been disabled.';
-          }
-          return fbErr instanceof Error
-            ? fbErr.message
-            : lang === 'bn'
-              ? 'ইমেইল লগইন ব্যর্থ হয়েছে।'
-              : 'Email sign-in failed.';
-        }
+      if (!normalizedFirebaseEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedFirebaseEmail)) {
+        return lang === 'bn'
+          ? 'সঠিক User ID (যেমন: TCH-101, STD-2026-001) বা Email দিন।'
+          : 'Please enter a valid User ID (e.g. TCH-101, STD-2026-001) or Email.';
       }
-      return (
-        data.error ||
-        (lang === 'bn'
+
+      await signInWithEmailAndPassword(auth, normalizedFirebaseEmail, password);
+      clearLegacyPortalSession();
+      setMode('workspace');
+      return null;
+    } catch (fbErr) {
+      const code = (fbErr as { code?: string })?.code || '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-email'
+      ) {
+        return lang === 'bn'
           ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
-          : 'Invalid Email/User ID or password.')
-      );
-    } catch {
-      return lang === 'bn'
-        ? 'সার্ভারে লগইন করতে ব্যর্থ হয়েছে।'
-        : 'Unable to reach portal login service.';
+          : 'Invalid Email/User ID or password.';
+      }
+      if (code === 'auth/too-many-requests') {
+        return lang === 'bn'
+          ? 'অনেকবার ভুল প্রচেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+          : 'Too many attempts. Please wait and try again.';
+      }
+      if (code === 'auth/user-disabled') {
+        return lang === 'bn'
+          ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
+          : 'This account has been disabled.';
+      }
+      if (code === 'auth/operation-not-allowed') {
+        return lang === 'bn'
+          ? 'Firebase Console → Authentication থেকে Email/Password লগইন চালু করুন।'
+          : 'Please enable Email/Password sign-in in Firebase Console → Authentication.';
+      }
+      if (code === 'auth/network-request-failed') {
+        return t('noInternetLogin');
+      }
+      return fbErr instanceof Error
+        ? fbErr.message
+        : lang === 'bn'
+          ? 'Firebase লগইন ব্যর্থ হয়েছে।'
+          : 'Firebase sign-in failed.';
     }
   };
 

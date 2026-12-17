@@ -13,8 +13,16 @@ import {
   ClipboardCheck,
   CheckCircle2,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  provisionPortalFirebaseAccount,
+  validatePortalUserId,
+  type ProvisionPortalAccountResult,
+} from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
   formatWhatsappTemplate,
@@ -256,8 +264,29 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       return;
     }
 
-    const trimmedPortalId = form.portalUserId.trim().slice(0, 80);
+    if (!editing && form.roleType === 'parent') {
+      setFormError(
+        lang === 'bn'
+          ? 'অভিভাবক অ্যাকাউন্ট শুধুমাত্র শিক্ষার্থী (Students) ভর্তি ফর্ম থেকে তৈরি করা যাবে।'
+          : 'Guardian accounts can only be created from the Student admission form.'
+      );
+      return;
+    }
+
+    const idValidation = validatePortalUserId(form.portalUserId, lang);
+    if (!idValidation.ok) {
+      setFormError(idValidation.error);
+      return;
+    }
+    const trimmedPortalId = idValidation.userId;
     const trimmedPassword = form.portalPassword.trim();
+    const needsNewAuthAccount = !editing || !editing.ownerUid;
+    const wantsCredentialChange = Boolean(
+      editing?.ownerUid &&
+        (trimmedPassword.length > 0 ||
+          (editing.portalUserId && trimmedPortalId !== editing.portalUserId))
+    );
+
     if (form.roleType !== 'scanner' && !isValidWhatsappPhone(form.phone)) {
       setFormError(
         lang === 'bn'
@@ -266,11 +295,27 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       );
       return;
     }
+    if (needsNewAuthAccount && trimmedPassword.length < 6) {
+      setFormError(
+        lang === 'bn'
+          ? 'Firebase Auth অ্যাকাউন্ট তৈরির জন্য কমপক্ষে ৬ অক্ষরের পোর্টাল পাসওয়ার্ড দিন।'
+          : 'A portal password (min 6 characters) is required to create the Firebase Auth account.'
+      );
+      return;
+    }
     if (trimmedPassword.length > 0 && trimmedPassword.length < 6) {
       setFormError(
         lang === 'bn'
           ? 'পোর্টাল পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
           : 'Portal password must be at least 6 characters.'
+      );
+      return;
+    }
+    if (effectiveOffline && (needsNewAuthAccount || wantsCredentialChange)) {
+      setFormError(
+        lang === 'bn'
+          ? 'অফলাইন অবস্থায় নতুন User ID ও পাসওয়ার্ড দিয়ে Firebase Auth অ্যাকাউন্ট তৈরি বা পরিবর্তন করা যাবে না। অনুগ্রহ করে ইন্টারনেট সংযোগ চালু করে আবার চেষ্টা করুন।'
+          : 'Cannot create or update Firebase Auth accounts while offline. Please connect to the internet and try again.'
       );
       return;
     }
@@ -478,52 +523,159 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         return;
       }
 
-      const prevLinks = JSON.stringify(editing?.linkedStudentIds || []);
-      const nextLinks = JSON.stringify(linkedStudentsClean);
-      const needsCredUpdate =
-        trimmedPortalId &&
-        (trimmedPassword.length >= 6 ||
-          trimmedPortalId !== editing?.portalUserId ||
-          portalRole !== (editing ? mapTeacherCategoryToUserRole(editing.roleType) : undefined) ||
-          prevLinks !== nextLinks);
+      if (!isAdminUser && needsNewAuthAccount) {
+        setFormError(
+          lang === 'bn'
+            ? 'নতুন শিক্ষক বা কর্মচারীর Firebase Auth অ্যাকাউন্ট তৈরি করতে School Admin বা Super Admin হিসেবে লগইন করুন।'
+            : 'Only School Admin or Super Admin can create Firebase Auth accounts for teachers/staff.'
+        );
+        setSaving(false);
+        return;
+      }
 
-      if (needsCredUpdate) {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) {
-          setFormError(
-            lang === 'bn'
-              ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করুন।'
-              : 'Authentication session unavailable.'
-          );
-          setSaving(false);
-          return;
-        }
-        const credResp = await fetch('/api/admin/portal-credentials', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            userId: trimmedPortalId,
-            password: trimmedPassword || undefined,
+      if (wantsCredentialChange) {
+        setFormError(
+          lang === 'bn'
+            ? 'ইতিমধ্যে তৈরি Firebase Auth অ্যাকাউন্টের User ID বা পাসওয়ার্ড এখান থেকে পরিবর্তন করা যাবে না। অনুগ্রহ করে পুরনো User ID অপরিবর্তিত রাখুন ও পাসওয়ার্ড খালি রাখুন, অথবা Firebase Console থেকে পাসওয়ার্ড রিসেট করুন।'
+            : 'Cannot change the User ID or password of an already-linked Firebase Auth account here. Leave password blank and keep User ID unchanged, or reset via Firebase Console.'
+        );
+        setSaving(false);
+        return;
+      }
+
+      let staffUid = editing?.ownerUid || '';
+      let provisionResult: ProvisionPortalAccountResult | null = null;
+
+      if (needsNewAuthAccount) {
+        const idToken = await auth?.currentUser?.getIdToken().catch(() => null);
+        try {
+          provisionResult = await provisionPortalFirebaseAccount({
+            rawUserId: trimmedPortalId,
+            password: trimmedPassword,
+            displayName: form.nameBn.trim() || form.nameEn.trim() || trimmedPortalId,
             role: portalRole,
-            recordId: id,
-            displayName: form.nameBn.trim() || form.nameEn.trim(),
-            subject: form.subject.trim(),
-            linkedStudentIds: linkedStudentsClean,
-          }),
-        });
-        if (!credResp.ok) {
-          const errJson = (await credResp.json().catch(() => ({}))) as { error?: string };
-          setFormError(errJson.error || 'Failed to save portal credentials.');
+            lang,
+            idToken,
+          });
+          staffUid = provisionResult.uid;
+          privatePayload.portalUserId = provisionResult.userId;
+        } catch (authErr) {
+          setFormError(
+            authErr instanceof Error
+              ? authErr.message
+              : lang === 'bn'
+                ? 'Firebase Auth অ্যাকাউন্ট তৈরি ব্যর্থ হয়েছে।'
+                : 'Failed to create Firebase Auth account.'
+          );
           setSaving(false);
           return;
         }
       }
 
+      if (staffUid) {
+        privatePayload.ownerUid = staffUid;
+        if (qrPayload) {
+          qrPayload.ownerUid = staffUid;
+        }
+      }
+
       const batch = writeBatch(db);
       const now = serverTimestamp();
+      const displayNameClean = (
+        form.nameBn.trim() ||
+        form.nameEn.trim() ||
+        trimmedPortalId
+      ).slice(0, 160);
+      const cleanPhotoUrl =
+        form.photoUrl.trim() &&
+        (/^https?:\/\//i.test(form.photoUrl.trim()) || form.photoUrl.trim().startsWith('/src/assets/'))
+          ? form.photoUrl.trim()
+          : '';
+      const targetAccountStatus = form.status === 'Inactive' ? 'disabled' : 'active';
+
+      if (provisionResult && staffUid) {
+        if (provisionResult.needsClientUserDocWrite) {
+          const userDocPayload: Record<string, unknown> = {
+            uid: staffUid,
+            userId: provisionResult.userId.slice(0, 80),
+            displayName: displayNameClean,
+            email: provisionResult.email,
+            role: portalRole,
+            assignmentStatus: 'linked',
+            isPrimarySuperAdmin: false,
+            accountStatus: targetAccountStatus,
+            emailVerified: false,
+            providerId: 'password',
+            linkedTeacherId: id,
+            createdAt: now,
+            updatedAt: now,
+          };
+          if (cleanPhotoUrl) {
+            userDocPayload.photoUrl = cleanPhotoUrl;
+          }
+          batch.set(doc(db, 'users', staffUid), userDocPayload);
+
+          if (portalRole === 'school_admin' || portalRole === 'super_admin') {
+            batch.set(doc(db, 'admins', staffUid), {
+              uid: staffUid,
+              email: provisionResult.email,
+              role: portalRole,
+              createdAt: now,
+            });
+          }
+        } else {
+          batch.update(doc(db, 'users', staffUid), {
+            userId: provisionResult.userId.slice(0, 80),
+            displayName: displayNameClean,
+            linkedTeacherId: id,
+            assignmentStatus: 'linked',
+            accountStatus: targetAccountStatus,
+            updatedAt: now,
+          });
+        }
+      } else if (editing && staffUid && isAdminUser) {
+        const existingUserSnap = await getDoc(doc(db, 'users', staffUid)).catch(() => null);
+        if (existingUserSnap?.exists()) {
+          const existingUserData = existingUserSnap.data() as UserAccount;
+          const canUpdateRole =
+            !existingUserData.isPrimarySuperAdmin &&
+            (existingUserData.role !== 'super_admin' || isSuperAdmin) &&
+            (portalRole !== 'super_admin' || isSuperAdmin);
+
+          const userUpdates: Record<string, unknown> = {
+            displayName: displayNameClean,
+            linkedTeacherId: id,
+            assignmentStatus: 'linked',
+            updatedAt: now,
+          };
+          if (cleanPhotoUrl) {
+            userUpdates.photoUrl = cleanPhotoUrl;
+          }
+          if (!existingUserData.isPrimarySuperAdmin) {
+            userUpdates.accountStatus = targetAccountStatus;
+          }
+          if (canUpdateRole && !(staffUid === user.uid && !isSuperAdmin)) {
+            userUpdates.role = portalRole;
+          }
+          batch.update(doc(db, 'users', staffUid), userUpdates);
+
+          const existingAdminSnap = await getDoc(doc(db, 'admins', staffUid)).catch(() => null);
+          if (portalRole === 'school_admin' || portalRole === 'super_admin') {
+            if (!existingAdminSnap?.exists()) {
+              batch.set(doc(db, 'admins', staffUid), {
+                uid: staffUid,
+                email: existingUserData.email || form.email.trim() || `${trimmedPortalId.toLowerCase()}@provati.school`,
+                role: portalRole,
+                createdAt: now,
+              });
+            } else if (canUpdateRole) {
+              batch.update(doc(db, 'admins', staffUid), { role: portalRole });
+            }
+          } else if (existingAdminSnap?.exists() && canUpdateRole && staffUid !== user.uid) {
+            batch.delete(doc(db, 'admins', staffUid));
+          }
+        }
+      }
 
       const hasFirestoreCreatedAt = Boolean(
         editing?.createdAt &&
@@ -540,6 +692,18 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       }
 
       batch.set(doc(db, 'teachers', id), privatePayload);
+
+      // Sync existing active QR token ownerUid if newly provisioned
+      if (staffUid && editing && hasExistingQr) {
+        qrTokens
+          .filter((q) => q.studentId === id && q.active && q.ownerUid !== staffUid)
+          .forEach((existingQr) => {
+            batch.update(doc(db, 'qr_tokens', existingQr.id), {
+              ownerUid: staffUid,
+              updatedAt: now,
+            });
+          });
+      }
 
       // Sync non-PII public biodata to directory (skip scanner device entries from public staff roster)
       batch.set(doc(db, 'teacher_public_profiles', id), {
@@ -591,11 +755,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       await batch.commit();
       setShowModal(false);
     } catch (err) {
-      if (effectiveOffline) {
+      if (effectiveOffline && editing?.ownerUid) {
         await enqueueOperation({
           type: 'teacher',
-          action: editing ? 'update' : 'create',
-          docId: editing ? editing.id : `tch_${Date.now()}`,
+          action: 'update',
+          docId: editing.id,
           payload: {
             teacherCode: form.teacherCode.trim(),
             roleType: form.roleType,
@@ -1285,7 +1449,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   <option value="teacher">{getCategoryLabel('teacher', lang)}</option>
                   <option value="accountant">{getCategoryLabel('accountant', lang)}</option>
                   <option value="receptionist">{getCategoryLabel('receptionist', lang)}</option>
-                  <option value="parent">{getCategoryLabel('parent', lang)}</option>
+                  {editing?.roleType === 'parent' && (
+                    <option value="parent">{getCategoryLabel('parent', lang)}</option>
+                  )}
                   <option value="scanner">{getCategoryLabel('scanner', lang)}</option>
                   <option value="head_teacher">{getCategoryLabel('head_teacher', lang)}</option>
                   <option value="school_admin">{getCategoryLabel('school_admin', lang)}</option>
@@ -1575,42 +1741,85 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 </div>
               )}
 
-              <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block mb-1 font-medium">
-                    {lang === 'bn' ? 'পোর্টাল ইউজার আইডি (User ID)' : 'Portal Login User ID'}
-                  </label>
-                  <input
-                    value={form.portalUserId}
-                    onChange={(e) => setForm({ ...form, portalUserId: e.target.value })}
-                    placeholder="TCH-101"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-medium">
+              <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold text-slate-800 dark:text-slate-200">
                     {lang === 'bn'
-                      ? editing
-                        ? 'নতুন পোর্টাল পাসওয়ার্ড (ঐচ্ছিক)'
-                        : 'পোর্টাল পাসওয়ার্ড (ঐচ্ছিক, কমপক্ষে ৬ অক্ষর)'
-                      : 'Portal Password (optional, min 6 chars)'}
-                  </label>
-                  <div className="relative">
+                      ? 'Firebase পোর্টাল লগইন পরিচয় (User ID ও পাসওয়ার্ড)'
+                      : 'Firebase Portal Login Credentials (User ID & Password)'}
+                  </p>
+                  {editing?.ownerUid && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      <CheckCircle2 className="w-3 h-3" />
+                      {lang === 'bn' ? 'Firebase Auth সংযুক্ত' : 'Firebase Auth Linked'}
+                    </span>
+                  )}
+                </div>
+                {effectiveOffline && (!editing || !editing.ownerUid) && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300">
+                    {lang === 'bn'
+                      ? 'সতর্কতা: আপনি বর্তমানে অফলাইনে আছেন। ইন্টারনেট সংযোগ ছাড়া নতুন Firebase Auth অ্যাকাউন্ট তৈরি করা যাবে না।'
+                      : 'Warning: You are currently offline. Creating a new Firebase Auth account requires an active internet connection.'}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block mb-1 font-medium">
+                      {lang === 'bn' ? 'পোর্টাল ইউজার আইডি (User ID) *' : 'Portal Login User ID *'}
+                    </label>
                     <input
-                      type={showPortalPassword ? 'text' : 'password'}
-                      value={form.portalPassword}
-                      onChange={(e) => setForm({ ...form, portalPassword: e.target.value })}
-                      placeholder={editing ? 'Leave blank to keep unchanged' : '••••••'}
-                      className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      required
+                      readOnly={Boolean(editing?.ownerUid)}
+                      value={form.portalUserId}
+                      onChange={(e) => setForm({ ...form, portalUserId: e.target.value })}
+                      placeholder="TCH-101"
+                      className={`w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-mono ${
+                        editing?.ownerUid
+                          ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500 cursor-not-allowed'
+                          : 'bg-transparent'
+                      }`}
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPortalPassword((v) => !v)}
-                      aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                    >
-                      {showPortalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
+                  </div>
+                  <div>
+                    <label className="block mb-1 font-medium">
+                      {lang === 'bn'
+                        ? editing?.ownerUid
+                          ? 'পোর্টাল পাসওয়ার্ড (Firebase-এ সংরক্ষিত)'
+                          : 'পোর্টাল পাসওয়ার্ড (আবশ্যক, কমপক্ষে ৬ অক্ষর) *'
+                        : editing?.ownerUid
+                          ? 'Portal Password (Managed in Firebase Auth)'
+                          : 'Portal Password (min 6 chars) *'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPortalPassword ? 'text' : 'password'}
+                        required={!editing || !editing.ownerUid}
+                        minLength={!editing || !editing.ownerUid ? 6 : undefined}
+                        disabled={Boolean(editing?.ownerUid)}
+                        value={form.portalPassword}
+                        onChange={(e) => setForm({ ...form, portalPassword: e.target.value })}
+                        placeholder={
+                          editing?.ownerUid
+                            ? lang === 'bn'
+                              ? 'ইতিমধ্যে Firebase Auth-এ সংযুক্ত'
+                              : 'Already linked in Firebase Auth'
+                            : '••••••'
+                        }
+                        className={`w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-mono ${
+                          editing?.ownerUid
+                            ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500 cursor-not-allowed'
+                            : 'bg-transparent'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPortalPassword((v) => !v)}
+                        aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        {showPortalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

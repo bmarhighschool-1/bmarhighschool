@@ -5,12 +5,25 @@ import {
   GoogleAuthProvider,
   inMemoryPersistence,
   initializeAuth,
+  signInWithEmailAndPassword,
   signOut,
   updateProfile,
   type Auth,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getFirestore,
+  limit,
+  query,
+  where,
+  type Firestore,
+} from 'firebase/firestore';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
+import type { UserAccount, UserRole } from '../types/school';
 
 export interface FirebaseRuntimeConfig {
   projectId: string;
@@ -217,6 +230,80 @@ export function normalizePortalIdentifierToEmail(rawIdentifier: string): {
   };
 }
 
+export function validatePortalUserId(
+  rawIdentifier: string,
+  lang: 'bn' | 'en' = 'bn'
+): { ok: true; userId: string; email: string } | { ok: false; error: string } {
+  const trimmed = String(rawIdentifier || '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error:
+        lang === 'bn'
+          ? 'পোর্টাল ইউজার আইডি (User ID) দিন (যেমন: TCH-101 বা user@school.com)।'
+          : 'Please enter a Portal User ID (e.g. TCH-101 or user@school.com).',
+    };
+  }
+  if (trimmed.length > 80) {
+    return {
+      ok: false,
+      error:
+        lang === 'bn'
+          ? 'User ID সর্বোচ্চ ৮০ অক্ষরের হতে পারবে।'
+          : 'User ID must be at most 80 characters.',
+    };
+  }
+  if (trimmed.includes('@')) {
+    const email = trimmed.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return {
+        ok: false,
+        error:
+          lang === 'bn'
+            ? 'সঠিক Email অথবা কেবল User ID দিন (যেমন: TCH-101, STD-2026-001)।'
+            : 'Please enter a valid Email or plain User ID (e.g. TCH-101, STD-2026-001).',
+      };
+    }
+    return { ok: true, userId: trimmed, email };
+  }
+  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error:
+        lang === 'bn'
+          ? 'User ID কমপক্ষে ৩ অক্ষরের হতে হবে এবং শুধু ইংরেজি অক্ষর, সংখ্যা, ".", "_" বা "-" ব্যবহার করা যাবে (ফাঁকা স্থান নয়)।'
+          : 'User ID must be at least 3 characters and use only letters, numbers, ".", "_" or "-" (no spaces).',
+    };
+  }
+  const { email, userId } = normalizePortalIdentifierToEmail(trimmed);
+  return { ok: true, userId, email };
+}
+
+function mapFirebaseAuthCreationError(err: unknown, lang: 'bn' | 'en' = 'bn'): string {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'auth/email-already-in-use') {
+    return lang === 'bn'
+      ? 'এই User ID টি Firebase Auth-এ ইতিমধ্যে ব্যবহৃত হয়েছে। ভিন্ন User ID দিন।'
+      : 'This User ID already exists in Firebase Authentication. Please use a different User ID.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return lang === 'bn'
+      ? 'Firebase Console → Authentication → Sign-in method থেকে Email/Password চালু করুন।'
+      : 'Please enable Email/Password sign-in provider in Firebase Console → Authentication.';
+  }
+  if (code === 'auth/weak-password') {
+    return lang === 'bn'
+      ? 'পাসওয়ার্ডটি খুবই দুর্বল; অন্তত ৬ অক্ষরের পাসওয়ার্ড দিন।'
+      : 'Password is too weak; please use at least 6 characters.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return lang === 'bn'
+      ? 'নেটওয়ার্ক সংযোগ না থাকায় Firebase Auth অ্যাকাউন্ট তৈরি করা যায়নি।'
+      : 'Network error while creating Firebase Auth account. Check your internet connection.';
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export async function createSecondaryFirebaseUser(
   rawIdentifier: string,
   password: string,
@@ -239,16 +326,40 @@ export async function createSecondaryFirebaseUser(
   try {
     secApp = initializeApp(activeFirebaseConfig, secName);
     secAuth = initializeAuth(secApp, { persistence: inMemoryPersistence });
-    const cred = await createUserWithEmailAndPassword(secAuth, email, password);
-    const cleanName = (displayName || userId || email.split('@')[0]).trim().slice(0, 160);
-    if (cleanName) {
-      await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+    try {
+      const cred = await createUserWithEmailAndPassword(secAuth, email, password);
+      const cleanName = (displayName || userId || email.split('@')[0]).trim().slice(0, 160);
+      if (cleanName) {
+        await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+      }
+      return {
+        uid: cred.user.uid,
+        email: cred.user.email || email,
+        userId,
+      };
+    } catch (createErr) {
+      const code = (createErr as { code?: string })?.code || '';
+      if (code === 'auth/email-already-in-use') {
+        try {
+          const recovered = await signInWithEmailAndPassword(secAuth, email, password);
+          const existingSnap = db ? await getDoc(doc(db, 'users', recovered.user.uid)).catch(() => null) : null;
+          if (!existingSnap || !existingSnap.exists()) {
+            const cleanName = (displayName || userId || email.split('@')[0]).trim().slice(0, 160);
+            if (cleanName) {
+              await updateProfile(recovered.user, { displayName: cleanName }).catch(() => {});
+            }
+            return {
+              uid: recovered.user.uid,
+              email: recovered.user.email || email,
+              userId,
+            };
+          }
+        } catch {
+          // Password mismatch or account already claimed; fall through to duplicate error
+        }
+      }
+      throw new Error(mapFirebaseAuthCreationError(createErr, 'en'));
     }
-    return {
-      uid: cred.user.uid,
-      email: cred.user.email || email,
-      userId,
-    };
   } finally {
     if (secAuth) {
       await signOut(secAuth).catch(() => {});
@@ -256,6 +367,175 @@ export async function createSecondaryFirebaseUser(
     if (secApp) {
       await deleteApp(secApp).catch(() => {});
     }
+  }
+}
+
+export interface ProvisionPortalAccountParams {
+  rawUserId: string;
+  password?: string;
+  displayName: string;
+  role: UserRole;
+  lang?: 'bn' | 'en';
+  allowExistingParentReuse?: boolean;
+  existingLinkedUid?: string;
+  idToken?: string | null;
+}
+
+export interface ProvisionPortalAccountResult {
+  uid: string;
+  email: string;
+  userId: string;
+  alreadyExisted: boolean;
+  needsClientUserDocWrite: boolean;
+  existingUser?: UserAccount;
+}
+
+export async function provisionPortalFirebaseAccount({
+  rawUserId,
+  password = '',
+  displayName,
+  role,
+  lang = 'bn',
+  allowExistingParentReuse = false,
+  existingLinkedUid = '',
+  idToken,
+}: ProvisionPortalAccountParams): Promise<ProvisionPortalAccountResult> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error(
+      lang === 'bn'
+        ? 'ইন্টারনেট সংযোগ ছাড়া Firebase Auth অ্যাকাউন্ট তৈরি বা আপডেট করা যাবে না। অনলাইনে এসে চেষ্টা করুন।'
+        : 'Cannot create or update Firebase Auth accounts while offline. Please connect to the internet and try again.'
+    );
+  }
+  if (!isFirebaseConfigured || !isValidFirebaseConfig(activeFirebaseConfig) || !db || !auth) {
+    throw new Error(
+      lang === 'bn'
+        ? 'Firebase কনফিগার করা হয়নি। প্রথমে System Config থেকে Firebase সেটআপ করুন।'
+        : 'Firebase is not configured yet. Please configure Firebase in System Config first.'
+    );
+  }
+
+  const validation = validatePortalUserId(rawUserId, lang);
+  if (!validation.ok) {
+    throw new Error(validation.error);
+  }
+  const { userId, email } = validation;
+  const cleanName = (displayName || userId || email.split('@')[0]).trim().slice(0, 160);
+  const cleanPassword = String(password || '').trim();
+
+  // Check Firestore users collection for existing account with this normalized email
+  let existingFound: UserAccount | null = null;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'users'), where('email', '==', email), limit(1))
+    );
+    if (!snap.empty) {
+      const docSnap = snap.docs[0];
+      const data = docSnap.data() as UserAccount;
+      existingFound = { ...data, uid: data.uid || docSnap.id };
+    }
+  } catch {
+    // Non-admin caller may lack list permission on /users; server or Auth checks will handle duplicates
+  }
+
+  if (existingFound) {
+    if (existingLinkedUid && existingFound.uid === existingLinkedUid) {
+      return {
+        uid: existingFound.uid,
+        email: existingFound.email || email,
+        userId: existingFound.userId || userId,
+        alreadyExisted: true,
+        needsClientUserDocWrite: false,
+        existingUser: existingFound,
+      };
+    }
+    if (allowExistingParentReuse && role === 'parent') {
+      if (existingFound.role !== 'parent') {
+        throw new Error(
+          lang === 'bn'
+            ? `User ID "${userId}" ইতিমধ্যে "${existingFound.role}" অ্যাকাউন্টে ব্যবহৃত হয়েছে। অভিভাবকের জন্য আলাদা User ID দিন।`
+            : `User ID "${userId}" already belongs to a "${existingFound.role}" account. Please use a different User ID for the guardian.`
+        );
+      }
+      return {
+        uid: existingFound.uid,
+        email: existingFound.email || email,
+        userId: existingFound.userId || userId,
+        alreadyExisted: true,
+        needsClientUserDocWrite: false,
+        existingUser: existingFound,
+      };
+    }
+    throw new Error(
+      lang === 'bn'
+        ? `User ID "${userId}" ইতিমধ্যে আরেকটি অ্যাকাউন্টে ব্যবহৃত হয়েছে। অনুগ্রহ করে ভিন্ন User ID দিন।`
+        : `User ID "${userId}" is already registered to another account. Please choose a different User ID.`
+    );
+  }
+
+  if (!cleanPassword || cleanPassword.length < 6) {
+    throw new Error(
+      lang === 'bn'
+        ? `"${userId}" অ্যাকাউন্ট তৈরির জন্য কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।`
+        : `A password of at least 6 characters is required to create account "${userId}".`
+    );
+  }
+
+  const activeToken =
+    idToken || (await auth.currentUser?.getIdToken().catch(() => null)) || null;
+
+  if (activeToken) {
+    const srvResp = await fetch('/api/admin/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${activeToken}`,
+      },
+      body: JSON.stringify({
+        action: 'create_user',
+        identifier: userId,
+        password: cleanPassword,
+        displayName: cleanName,
+        role,
+        linkSelection: 'none',
+      }),
+    }).catch(() => null);
+
+    if (srvResp) {
+      const rJson = (await srvResp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        serverSynced?: boolean;
+        fallbackToClientAuth?: boolean;
+        error?: string;
+        user?: UserAccount;
+      };
+      if (srvResp.ok && rJson.ok && rJson.user?.uid) {
+        return {
+          uid: rJson.user.uid,
+          email: rJson.user.email || email,
+          userId: rJson.user.userId || userId,
+          alreadyExisted: false,
+          needsClientUserDocWrite: false,
+          existingUser: rJson.user,
+        };
+      }
+      if (!srvResp.ok && [400, 403, 409].includes(srvResp.status)) {
+        throw new Error(rJson.error || 'Failed to create Firebase Auth user.');
+      }
+    }
+  }
+
+  try {
+    const created = await createSecondaryFirebaseUser(userId, cleanPassword, cleanName);
+    return {
+      uid: created.uid,
+      email: created.email,
+      userId: created.userId || userId,
+      alreadyExisted: false,
+      needsClientUserDocWrite: true,
+    };
+  } catch (err) {
+    throw new Error(mapFirebaseAuthCreationError(err, lang));
   }
 }
 
