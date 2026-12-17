@@ -1,5 +1,5 @@
-export const SCHOOL_ADMIN_DESK: 'school_admin_desk';
-export const HEAD_TEACHER_DESK: 'head_teacher_desk';
+export const SCHOOL_ADMIN_DESK = 'school_admin_desk' as const;
+export const HEAD_TEACHER_DESK = 'head_teacher_desk' as const;
 
 export function toFirestoreSafeId(raw: unknown, fallbackPrefix?: string): string;
 export function sanitizePlainText(raw?: unknown, maxLen?: number): string;
