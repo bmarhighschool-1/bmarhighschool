@@ -1052,6 +1052,144 @@ export async function fsDeleteDoc(fsAuth, collectionPath, docId) {
   return true;
 }
 
+export function getFirestoreDocumentPath(fsAuth, collectionPath, docId) {
+  const base = String(fsAuth?.baseUrl || '');
+  const marker = '/v1/';
+  const idx = base.indexOf(marker);
+  const relBase = idx >= 0 ? base.slice(idx + marker.length) : '';
+  return `${relBase}/${collectionPath}/${docId}`;
+}
+
+export async function fsCommitWrites(fsAuth, writes = []) {
+  if (!fsAuth || !fsAuth.baseUrl) return { ok: false, skipped: true, written: 0 };
+  if (!Array.isArray(writes) || writes.length === 0) return { ok: true, written: 0, results: [] };
+
+  const commitUrl = `${fsAuth.baseUrl}:commit`;
+  const allResults = [];
+  let written = 0;
+
+  for (let i = 0; i < writes.length; i += 350) {
+    const chunk = writes.slice(i, i + 350).map((w) => {
+      if (w.type === 'delete') {
+        return {
+          delete: getFirestoreDocumentPath(fsAuth, w.collection, w.docId),
+          ...(w.currentDocument ? { currentDocument: w.currentDocument } : {}),
+        };
+      }
+      const fields = {};
+      const dataObj = w.data || {};
+      for (const [k, v] of Object.entries(dataObj)) {
+        if (v !== undefined) fields[k] = toFirestoreValue(v);
+      }
+      const out = {
+        update: {
+          name: getFirestoreDocumentPath(fsAuth, w.collection, w.docId),
+          fields,
+        },
+      };
+      if (Array.isArray(w.updateMask) && w.updateMask.length > 0) {
+        out.updateMask = { fieldPaths: w.updateMask };
+      }
+      if (w.currentDocument) {
+        out.currentDocument = w.currentDocument;
+      }
+      return out;
+    });
+
+    const resp = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${fsAuth.bearerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: chunk }),
+    });
+
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      return {
+        ok: false,
+        status: resp.status,
+        written,
+        error: `Firestore COMMIT (${resp.status}): ${txt.slice(0, 240)}`,
+      };
+    }
+
+    const json = await resp.json().catch(() => ({}));
+    const results = Array.isArray(json.writeResults) ? json.writeResults : [];
+    allResults.push(...results);
+    written += chunk.length;
+  }
+
+  return { ok: true, written, results: allResults };
+}
+
+export async function fsBatchGetDocs(fsAuth, docRefs = []) {
+  if (!fsAuth || !fsAuth.baseUrl || !Array.isArray(docRefs) || docRefs.length === 0) return [];
+  const batchUrl = `${fsAuth.baseUrl}:batchGet`;
+  const docs = [];
+  for (let i = 0; i < docRefs.length; i += 100) {
+    const chunk = docRefs
+      .slice(i, i + 100)
+      .map((r) => getFirestoreDocumentPath(fsAuth, r.collection, r.docId));
+    const resp = await fetch(batchUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${fsAuth.bearerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ documents: chunk }),
+    });
+    if (!resp.ok) continue;
+    const rows = await resp.json().catch(() => []);
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (row?.found) {
+          const parsed = fromFirestoreDoc(row.found);
+          if (parsed) docs.push(parsed);
+        }
+      }
+    }
+  }
+  return docs;
+}
+
+export async function fsRunQuery(fsAuth, structuredQuery) {
+  if (!fsAuth || !fsAuth.baseUrl || !structuredQuery) {
+    return { ok: false, skipped: true, docs: [] };
+  }
+  const queryUrl = `${fsAuth.baseUrl}:runQuery`;
+  const resp = await fetch(queryUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${fsAuth.bearerToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '');
+    return {
+      ok: false,
+      status: resp.status,
+      needsIndex: resp.status === 400 && txt.includes('index'),
+      error: `Firestore RUN_QUERY (${resp.status}): ${txt.slice(0, 240)}`,
+      docs: [],
+    };
+  }
+  const rows = await resp.json().catch(() => []);
+  const docs = [];
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (row && row.document) {
+        const parsed = fromFirestoreDoc(row.document);
+        if (parsed) docs.push(parsed);
+      }
+    }
+  }
+  return { ok: true, docs };
+}
+
 // ---------------------------------------------------------------------------
 // Firebase ID Token + Strict SUPER_ADMIN_EMAIL & Staff Role Verification
 // ---------------------------------------------------------------------------

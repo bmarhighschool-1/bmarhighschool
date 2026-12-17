@@ -2,12 +2,52 @@
 import {
   fsDeleteDoc,
   fsGetDoc,
+  fsListCollection,
+  fsRunQuery,
   fsSetDoc,
   readEnv,
   resolveActiveFirebaseConfigWithKV,
   resolveFirestoreAuth,
   sendFcmV1Message,
 } from './messengerCore.js';
+import {
+  canActorAccessConversation,
+  canActorAccessNotification,
+  canCreateGroupChatCf,
+  canTeacherDirectMessageTarget,
+  deriveDeskScope,
+  fetchAllFsUsersBestEffort,
+  getActorDeskAliases,
+  hasDuplicateNotification,
+  HEAD_TEACHER_DESK,
+  isHeadTeacherActor,
+  isSchoolAdminActor,
+  markConversationMessagesSeen,
+  normalizeClassToken,
+  normalizePrefVolume,
+  queryActorConversationsFromFs,
+  queryActorNotificationsPaginated,
+  queryConversationMessagesPaginated,
+  queryMessengerDeltaSync,
+  resolveAuthoritativeTeacherClasses,
+  resolveVerifiedParentsMap,
+  resolveVerifiedRecipientsForStudents,
+  runHistoricalBackfill,
+  SCHOOL_ADMIN_DESK,
+  stampDeliveredReceipts,
+  syncMessengerWritesBestEffort,
+  toBlockedUserDoc,
+  toClassBroadcastDoc,
+  toConversationDoc,
+  toDeliveryLogDoc,
+  toDeviceTokenDoc,
+  toGroupMemberDoc,
+  toMessageDoc,
+  toMuteSettingDoc,
+  toPreferenceDoc,
+  toSchoolAnnouncementDoc,
+  toUserNotificationDoc,
+} from './messengerDocStore.js';
 import { resolvePlatformIntegrationsWithKV } from './platformConfig.js';
 
 const encoder = new TextEncoder();
@@ -22,7 +62,7 @@ export const STAFF_ROLES_SET = new Set([
   'receptionist',
 ]);
 
-export const ADMIN_ROLES_SET = new Set(['super_admin', 'school_admin', 'head_teacher']);
+export const ADMIN_ROLES_SET = new Set(['super_admin', 'school_admin']);
 
 const FORBIDDEN_MEDIA_FIELDS = [
   'attachments',
@@ -198,16 +238,7 @@ function canInitiatePersonalChatCf(senderRole, targetRole, policy) {
 }
 
 function getActorAliases(actor) {
-  const set = new Set();
-  if (actor.uid) set.add(String(actor.uid));
-  if (actor.recordId) set.add(String(actor.recordId));
-  if (actor.userId) set.add(String(actor.userId));
-  if (Array.isArray(actor.linkedStudentIds)) {
-    for (const sid of actor.linkedStudentIds) {
-      if (sid) set.add(String(sid));
-    }
-  }
-  return Array.from(set);
+  return getActorDeskAliases(actor);
 }
 
 export function collectTargetPushTokens(snap, targetUids = [], linkedStudentIds = []) {
@@ -496,29 +527,39 @@ export function pruneTokensFromSnap(snap, tokensToRemove = []) {
 async function resolveMessengerActorCf(request, env, snap, verifyPortalToken, resolveCfPortalPermissionsLive) {
   const portalSess = await verifyPortalToken(request, env);
   if (portalSess) {
-    const mappedRole = portalSess.role === 'super_admin' ? 'school_admin' : portalSess.role;
+    const rawRole = String(portalSess.role || 'student');
+    const permRole = rawRole === 'super_admin' ? 'school_admin' : rawRole;
     const perms = await resolveCfPortalPermissionsLive(
       env,
-      { uid: portalSess.uid, userId: portalSess.userId, role: mappedRole },
+      { uid: portalSess.uid, userId: portalSess.userId, role: permRole },
       snap
     );
     const matchedTeacher = (snap.teachers || []).find(
       (t) => String(t.id || '') === String(portalSess.recordId || '')
     );
-    const assignedClasses = Array.isArray(matchedTeacher?.assignedClasses)
-      ? matchedTeacher.assignedClasses.map((c) => String(c || '').trim()).filter(Boolean)
+    const assignedClasses = matchedTeacher
+      ? Array.isArray(matchedTeacher.assignedClasses)
+        ? matchedTeacher.assignedClasses.map((c) => String(c || '').trim()).filter(Boolean)
+        : []
       : portalSess.className
-        ? [String(portalSess.className)]
+        ? [String(portalSess.className).trim()].filter(Boolean)
         : [];
+    const linkedStudentIds = Array.from(
+      new Set([
+        ...(Array.isArray(portalSess.linkedStudentIds) ? portalSess.linkedStudentIds : []),
+        ...(Array.isArray(matchedTeacher?.linkedStudentIds) ? matchedTeacher.linkedStudentIds : []),
+      ].map((v) => String(v || '').trim()).filter(Boolean))
+    );
     return {
       kind: 'portal',
       uid: portalSess.uid,
       userId: portalSess.userId,
       email: `${portalSess.userId}@portal.local`,
-      role: mappedRole,
+      role: rawRole,
+      isPrimarySuperAdmin: rawRole === 'super_admin',
       displayName: portalSess.displayName || portalSess.userId,
       recordId: portalSess.recordId,
-      linkedStudentIds: portalSess.linkedStudentIds || [],
+      linkedStudentIds,
       assignedClasses,
       perms,
     };
@@ -561,23 +602,32 @@ async function resolveMessengerActorCf(request, env, snap, verifyPortalToken, re
     if (userDoc?.accountStatus === 'disabled' || u.disabled) return null;
 
     const role = isPrimarySuper ? 'super_admin' : String(userDoc?.role || 'student');
-    const linkedStudentIds = Array.isArray(userDoc?.linkedStudentIds)
-      ? userDoc.linkedStudentIds.map((v) => String(v || '').trim()).filter(Boolean)
-      : userDoc?.linkedStudentId
-        ? [String(userDoc.linkedStudentId)]
-        : [];
     const linkedTeacherId = String(userDoc?.linkedTeacherId || '');
-
     const matchedTeacher = (snap.teachers || []).find(
       (t) => (linkedTeacherId && String(t.id || '') === linkedTeacherId) || String(t.ownerUid || '') === uid
     );
+    const linkedByStu = (snap.students || [])
+      .filter((s) => String(s.parentUid || '') === uid || (role === 'student' && String(s.ownerUid || '') === uid))
+      .map((s) => String(s.id || ''));
+
+    const linkedStudentIds = Array.from(
+      new Set([
+        ...(Array.isArray(userDoc?.linkedStudentIds) ? userDoc.linkedStudentIds : []),
+        ...(userDoc?.linkedStudentId ? [userDoc.linkedStudentId] : []),
+        ...(Array.isArray(matchedTeacher?.linkedStudentIds) ? matchedTeacher.linkedStudentIds : []),
+        ...linkedByStu,
+      ].map((v) => String(v || '').trim()).filter(Boolean))
+    );
+
     const assignedClasses = Array.isArray(matchedTeacher?.assignedClasses)
       ? matchedTeacher.assignedClasses.map((c) => String(c || '').trim()).filter(Boolean)
-      : [];
+      : Array.isArray(userDoc?.assignedClasses)
+        ? userDoc.assignedClasses.map((c) => String(c || '').trim()).filter(Boolean)
+        : [];
 
     const perms = await resolveCfPortalPermissionsLive(
       env,
-      { uid, userId: String(userDoc?.userId || email), role },
+      { uid, userId: String(userDoc?.userId || email), role: role === 'super_admin' ? 'school_admin' : role },
       snap,
       idToken
     );
@@ -601,10 +651,13 @@ async function resolveMessengerActorCf(request, env, snap, verifyPortalToken, re
   }
 }
 
-function buildDirectoryCf(actor, snap, policy) {
+function buildDirectoryCf(actor, snap, policy, fsUsers = []) {
   const list = [];
   const seen = new Set();
   const actorAliases = new Set(getActorAliases(actor));
+  const assignedNorm = new Set(
+    resolveAuthoritativeTeacherClasses(actor, snap, fsUsers).map((c) => normalizeClassToken(c))
+  );
 
   const pushEntry = (item) => {
     if (!item || !item.uid || actorAliases.has(item.uid) || (item.recordId && actorAliases.has(item.recordId))) return;
@@ -614,11 +667,11 @@ function buildDirectoryCf(actor, snap, policy) {
     list.push(item);
   };
 
-  // School Admin & Head Teacher virtual mailboxes so Parent/Teacher/Admin routing never fails
+  // School Admin virtual desk (distinct from Head Teacher desk)
   if (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'staff' || actor.role === 'head_teacher') {
     pushEntry({
-      uid: 'school_admin_desk',
-      recordId: 'school_admin_desk',
+      uid: SCHOOL_ADMIN_DESK,
+      recordId: SCHOOL_ADMIN_DESK,
       nameBn: String(snap.settings?.nameBn || 'স্কুল প্রশাসন'),
       nameEn: String(snap.settings?.nameEn || 'School Admin'),
       role: 'school_admin',
@@ -629,9 +682,9 @@ function buildDirectoryCf(actor, snap, policy) {
   let hasExplicitHeadTeacher = false;
   for (const t of snap.teachers || []) {
     const rType = String(t.roleType || 'teacher');
-    if (rType === 'scanner') continue;
+    if (rType === 'scanner' || rType === 'parent' || t.status === 'Inactive') continue;
     if (rType === 'head_teacher') hasExplicitHeadTeacher = true;
-    const uid = String(t.ownerUid || (rType === 'parent' ? `cred_parent_${t.id}` : `cred_${rType}_${t.id}`));
+    const uid = String(t.ownerUid || `cred_${rType}_${t.id}`);
     pushEntry({
       uid,
       recordId: String(t.id || ''),
@@ -643,10 +696,11 @@ function buildDirectoryCf(actor, snap, policy) {
     });
   }
 
-  if (!hasExplicitHeadTeacher && (actor.role === 'parent' || actor.role === 'teacher' || actor.role === 'student' || actor.role === 'school_admin' || actor.role === 'super_admin')) {
+  // Head Teacher virtual desk (completely isolated from School Admin Inbox)
+  if (!hasExplicitHeadTeacher && ['parent', 'teacher', 'student', 'school_admin', 'super_admin'].includes(actor.role)) {
     pushEntry({
-      uid: 'head_teacher_desk',
-      recordId: 'head_teacher_desk',
+      uid: HEAD_TEACHER_DESK,
+      recordId: HEAD_TEACHER_DESK,
       nameBn: String(snap.settings?.headTeacherNameBn || 'প্রধান শিক্ষক'),
       nameEn: String(snap.settings?.headTeacherNameEn || 'Head Teacher'),
       role: 'head_teacher',
@@ -654,8 +708,16 @@ function buildDirectoryCf(actor, snap, policy) {
     });
   }
 
+  const { byStudent } = resolveVerifiedParentsMap(snap, fsUsers);
+
   for (const s of snap.students || []) {
     if (s.status === 'Transferred' || s.status === 'Archived') continue;
+    // Enforce assignedClass filter on directory for Teachers
+    if (actor.role === 'teacher') {
+      if (assignedNorm.size === 0 || !assignedNorm.has(normalizeClassToken(s.className))) {
+        continue;
+      }
+    }
     const stuUid = String(s.ownerUid || `cred_student_${s.id}`);
     pushEntry({
       uid: stuUid,
@@ -668,15 +730,17 @@ function buildDirectoryCf(actor, snap, policy) {
       roll: String(s.roll || ''),
       studentCode: String(s.studentCode || ''),
     });
-    if (s.parentUid || s.guardianName || s.guardianPhone || s.id) {
-      const parUid = String(s.parentUid || `cred_parent_parent_${s.id}`);
-      const stuNameBn = String(s.nameBn || s.nameEn || 'শিক্ষার্থী');
-      const stuNameEn = String(s.nameEn || s.nameBn || 'Student');
+
+    // Emit ONLY verified linked parent accounts (no ghost synthetic cred_parent_parent_<id> fabrication)
+    const verifiedParents = byStudent.get(String(s.id)) || [];
+    const stuNameBn = String(s.nameBn || s.nameEn || 'শিক্ষার্থী');
+    const stuNameEn = String(s.nameEn || s.nameBn || 'Student');
+    for (const vp of verifiedParents) {
       pushEntry({
-        uid: parUid,
-        recordId: `parent_${s.id}`,
-        nameBn: `${String(s.guardianName || `${stuNameBn}-এর অভিভাবক`)} (${stuNameBn})`,
-        nameEn: `${String(s.guardianName || `${stuNameEn}'s Guardian`)} (${stuNameEn})`,
+        uid: vp.uid,
+        recordId: vp.uid,
+        nameBn: `${String(vp.name || s.guardianName || `${stuNameBn}-এর অভিভাবক`)} (${stuNameBn})`,
+        nameEn: `${String(vp.name || s.guardianName || `${stuNameEn}'s Guardian`)} (${stuNameEn})`,
         role: 'parent',
         studentId: String(s.id || ''),
         studentNameBn: stuNameBn,
@@ -691,12 +755,13 @@ function buildDirectoryCf(actor, snap, policy) {
   return list;
 }
 
-function getBlockedSetForPair(snap, uidA, uidB) {
+function getBlockedSetForPair(snap, actorAliasesSet, peerUid) {
   const blocks = Array.isArray(snap.blockedUsers) ? snap.blockedUsers : [];
   return blocks.find(
     (b) =>
       b.active !== false &&
-      ((b.blockerUid === uidA && b.blockedUid === uidB) || (b.blockerUid === uidB && b.blockedUid === uidA))
+      ((actorAliasesSet.has(String(b.blockerUid || '')) && b.blockedUid === peerUid) ||
+        (b.blockerUid === peerUid && actorAliasesSet.has(String(b.blockedUid || ''))))
   );
 }
 
@@ -720,7 +785,8 @@ function resolveNotificationTargetsMuteAndPush(snap, targetUid, senderUid, categ
   const mutes = Array.isArray(snap.messageMuteSettings) ? snap.messageMuteSettings : [];
   const now = Date.now();
   const activeMute = mutes.find((m) => {
-    if (m.ownerUid !== targetUid || m.soundEnabled !== false) return false;
+    const isMutedFlag = m.muted === true || m.soundEnabled === false;
+    if (m.ownerUid !== targetUid || !isMutedFlag) return false;
     if (m.mutedUntil && new Date(m.mutedUntil).getTime() <= now) return false;
     if (conversationId && m.targetType === 'conversation' && m.targetId === conversationId) return true;
     if (senderUid && m.targetType === 'user' && m.targetId === senderUid) return true;
@@ -739,8 +805,8 @@ async function syncDocToFirestoreBestEffort(env, collectionName, docId, dataObj,
   try {
     const fsAuth = await resolveFirestoreAuth(env, fallbackIdToken);
     if (!fsAuth) return false;
-    await fsSetDoc(fsAuth, collectionName, docId, dataObj);
-    return true;
+    const res = await syncMessengerWritesBestEffort(fsAuth, [{ collection: collectionName, docId, data: dataObj }]);
+    return Boolean(res.ok);
   } catch {
     return false;
   }
@@ -776,7 +842,7 @@ export async function recordGateScanNotificationsCf({
   const userNotifs = [...(snap.userNotifications || [])];
   const deliveryLogs = [...(snap.deliveryLogs || [])];
   const duplicateKey = `${operationId}_${category}`;
-  if (userNotifs.some((n) => n.dedupeKey === duplicateKey)) {
+  if (hasDuplicateNotification(userNotifs, duplicateKey)) {
     return { snap, pushStatus: 'None' };
   }
 
@@ -784,24 +850,32 @@ export async function recordGateScanNotificationsCf({
   const titleBn = eventType === 'Exit' ? `গেট আউট অ্যালার্ট — ${schoolName}` : `গেট ইন অ্যালার্ট — ${schoolName}`;
   const titleEn = eventType === 'Exit' ? `Gate Out Alert` : `Gate In Alert`;
   const targetTokens = new Set();
+  const fsWrites = [];
 
   if (holderType === 'student' && student) {
+    const fsAuth = await resolveFirestoreAuth(env).catch(() => null);
+    const fsUsers = await fetchAllFsUsersBestEffort(fsAuth);
+    const { byStudent } = resolveVerifiedParentsMap(snap, fsUsers);
     const stuUid = String(student.ownerUid || `cred_student_${student.id}`);
-    const parentUid = String(student.parentUid || `cred_parent_parent_${student.id}`);
-    const targets = [
-      { uid: stuUid, role: 'student', studentId: String(student.id) },
-      { uid: parentUid, role: 'parent', studentId: String(student.id) },
-    ];
+    const verifiedParents = byStudent.get(String(student.id)) || [];
+
+    const targets = [{ uid: stuUid, role: 'student', studentId: String(student.id) }];
+    for (const vp of verifiedParents) {
+      if (vp.uid && vp.uid !== stuUid) {
+        targets.push({ uid: vp.uid, role: 'parent', studentId: String(student.id) });
+      }
+    }
+
     for (const tgt of targets) {
-      const nId = safeId(`un_${operationId}_${tgt.role}`, 'un');
-      const item = {
-        id: nId,
-        dedupeKey: `${duplicateKey}_${tgt.uid}`,
+      if (hasDuplicateNotification(userNotifs, duplicateKey, tgt.uid)) continue;
+      const nId = safeId(`un_${operationId}_${tgt.role}_${tgt.uid}`, 'un');
+      const item = toUserNotificationDoc({
         recipientUid: tgt.uid,
         recipientRole: tgt.role,
         studentId: tgt.studentId,
         studentCode: personCode,
         category,
+        messageTypeKey: cfgKey,
         titleBn,
         titleEn,
         bodyBn: messageBn,
@@ -810,28 +884,29 @@ export async function recordGateScanNotificationsCf({
         senderRole: 'school_system',
         isOfficialSchoolMessage: true,
         showPopup: Boolean(typeCfg?.showPopup),
-        popupDismissed: false,
+        popupDismissed: !Boolean(typeCfg?.showPopup),
         read: false,
         deliveryStatus: 'Sent',
+        dedupeKey: `${duplicateKey}_${tgt.uid}`,
         eventTime: eventTimeIso,
         serverSyncTime: serverSyncTimeIso,
         date: today,
         timeLabel,
         createdAt: serverSyncTimeIso,
-      };
-      userNotifs.unshift(item);
-      await syncDocToFirestoreBestEffort(env, 'user_notifications', nId, item);
+      });
+      userNotifs.unshift({ id: nId, ...item });
+      fsWrites.push({ collection: 'user_notifications', docId: nId, data: item, currentDocument: { exists: false } });
     }
-    collectTargetPushTokens(snap, [stuUid, parentUid], [String(student.id)]).forEach((t) => targetTokens.add(t));
+    collectTargetPushTokens(snap, targets.map((t) => t.uid), [String(student.id)]).forEach((t) => targetTokens.add(t));
   } else if (teacher) {
     const tUid = String(teacher.ownerUid || `cred_${teacher.roleType || 'teacher'}_${teacher.id}`);
     const nId = safeId(`un_${operationId}_staff`, 'un');
-    const item = {
-      id: nId,
+    const item = toUserNotificationDoc({
       dedupeKey: `${duplicateKey}_${tUid}`,
       recipientUid: tUid,
       recipientRole: String(teacher.roleType || 'teacher'),
       category,
+      messageTypeKey: cfgKey,
       titleBn,
       titleEn,
       bodyBn: messageBn,
@@ -848,22 +923,22 @@ export async function recordGateScanNotificationsCf({
       date: today,
       timeLabel,
       createdAt: serverSyncTimeIso,
-    };
-    userNotifs.unshift(item);
-    await syncDocToFirestoreBestEffort(env, 'user_notifications', nId, item);
+    });
+    userNotifs.unshift({ id: nId, ...item });
+    fsWrites.push({ collection: 'user_notifications', docId: nId, data: item, currentDocument: { exists: false } });
     collectTargetPushTokens(snap, [tUid, String(teacher.id)]).forEach((t) => targetTokens.add(t));
   }
 
   // Optional School Admin notification
   if (policy.gateNotifyAdmin || typeCfg?.notifyAdminOnTrigger) {
     const adminNotifId = safeId(`un_${operationId}_admin`, 'un');
-    const adminItem = {
-      id: adminNotifId,
-      dedupeKey: `${duplicateKey}_school_admin_desk`,
-      recipientUid: 'school_admin_desk',
+    const adminItem = toUserNotificationDoc({
+      dedupeKey: `${duplicateKey}_${SCHOOL_ADMIN_DESK}`,
+      recipientUid: SCHOOL_ADMIN_DESK,
       recipientRole: 'school_admin',
       studentId: student ? String(student.id) : '',
       category,
+      messageTypeKey: cfgKey,
       titleBn: `[Admin] ${titleBn}`,
       titleEn: `[Admin] ${titleEn}`,
       bodyBn: `${personNameBn || personNameEn}: ${messageBn}`,
@@ -878,16 +953,16 @@ export async function recordGateScanNotificationsCf({
       eventTime: eventTimeIso,
       serverSyncTime: serverSyncTimeIso,
       createdAt: serverSyncTimeIso,
-    };
-    userNotifs.unshift(adminItem);
-    await syncDocToFirestoreBestEffort(env, 'user_notifications', adminNotifId, adminItem);
+    });
+    userNotifs.unshift({ id: adminNotifId, ...adminItem });
+    fsWrites.push({ collection: 'user_notifications', docId: adminNotifId, data: adminItem, currentDocument: { exists: false } });
   }
 
   let pushStatus = 'None';
   let nextSnap = {
     ...snap,
-    userNotifications: userNotifs.slice(0, 800),
-    deliveryLogs: deliveryLogs.slice(0, 500),
+    userNotifications: userNotifs,
+    deliveryLogs,
   };
 
   if (pushEnabled && targetTokens.size > 0) {
@@ -904,21 +979,27 @@ export async function recordGateScanNotificationsCf({
   }
 
   const logId = safeId(`dlog_${operationId}`, 'dlog');
-  const logItem = {
-    id: logId,
-    messageType: cfgKey,
+  const logItem = toDeliveryLogDoc({
+    messageTypeKey: cfgKey,
     category,
     recipientUid: student ? String(student.ownerUid || student.id) : String(teacher?.id || ''),
     recipientName: personNameBn || personNameEn,
-    channel: 'in_app_push',
+    channel: pushStatus === 'Sent' ? 'web_push' : 'in_app',
     status: pushStatus === 'Failed' ? 'Failed' : 'Sent',
     bodyPreview: messageBn.slice(0, 200),
+    dedupeKey: duplicateKey,
     eventTime: eventTimeIso,
     serverSyncTime: serverSyncTimeIso,
     createdAt: serverSyncTimeIso,
-  };
-  nextSnap.deliveryLogs = [logItem, ...(nextSnap.deliveryLogs || [])].slice(0, 500);
-  await syncDocToFirestoreBestEffort(env, 'message_delivery_logs', logId, logItem);
+    updatedAt: serverSyncTimeIso,
+  });
+  nextSnap.deliveryLogs = [{ id: logId, ...logItem }, ...(nextSnap.deliveryLogs || [])];
+  fsWrites.push({ collection: 'message_delivery_logs', docId: logId, data: logItem });
+
+  const fsAuth = await resolveFirestoreAuth(env).catch(() => null);
+  if (fsAuth && fsWrites.length > 0) {
+    await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+  }
 
   return { snap: nextSnap, pushStatus };
 }
@@ -1035,13 +1116,11 @@ export async function handleCentralMessengerCf({
 
   const policy = resolveSchoolPolicy(snap.settings);
   const actorAliases = new Set(getActorAliases(actor));
-  const isAdmin = ADMIN_ROLES_SET.has(actor.role) || Boolean(actor.isPrimarySuperAdmin);
-  if (actor.role === 'school_admin' || actor.role === 'super_admin' || actor.role === 'head_teacher') {
-    actorAliases.add('school_admin_desk');
-  }
-  if (actor.role === 'head_teacher' || actor.role === 'super_admin') {
-    actorAliases.add('head_teacher_desk');
-  }
+  const isAdmin = isSchoolAdminActor(actor);
+  const isAdminOrHead = isAdmin || isHeadTeacherActor(actor);
+
+  const fsAuth = await resolveFirestoreAuth(env, actor.idToken || '').catch(() => null);
+  const fsUsers = await fetchAllFsUsersBestEffort(fsAuth);
 
   let body = {};
   if (method === 'POST' || method === 'DELETE') {
@@ -1052,50 +1131,174 @@ export async function handleCentralMessengerCf({
     }
   }
 
-  // 1. GET /central-messenger/bootstrap
+  // 1. GET /central-messenger/bootstrap (Firestore Document-Based First + Snapshot Merge, No Hard 1500/800 Truncation)
   if (method === 'GET' && route === '/central-messenger/bootstrap') {
-    const conversations = (snap.conversations || []).filter((c) => {
-      const parts = Array.isArray(c.participantUids) ? c.participantUids : [];
-      return parts.some((p) => actorAliases.has(String(p))) || c.createdBy === actor.uid;
-    });
+    const convMap = new Map();
+    for (const c of [...(snap.conversations || []), ...(snap.messengerConversations || [])]) {
+      if (canActorAccessConversation(c, actor)) convMap.set(String(c.id), c);
+    }
+    if (fsAuth) {
+      const fsConvRes = await queryActorConversationsFromFs(fsAuth, actor);
+      if (fsConvRes.ok) {
+        for (const c of fsConvRes.docs) convMap.set(String(c.id), c);
+      }
+    }
+    const conversations = Array.from(convMap.values()).sort((a, b) =>
+      String(b.updatedAt || b.lastMessageAt || '').localeCompare(String(a.updatedAt || a.lastMessageAt || ''))
+    );
     const convIds = new Set(conversations.map((c) => String(c.id || '')));
 
-    const messages = (snap.messengerMessages || []).filter(
-      (m) => convIds.has(String(m.conversationId || '')) || actorAliases.has(String(m.senderUid || ''))
+    // Load latest page per active conversation so historical threads never get clipped by a global 1500 limit
+    const messages = [];
+    const msgSeen = new Set();
+    const conversationMessageMeta = {};
+    for (const c of conversations.slice(0, 25)) {
+      const pageRes = await queryConversationMessagesPaginated({
+        fsAuth,
+        snap,
+        actor,
+        conversationId: String(c.id),
+        limit: 40,
+      });
+      conversationMessageMeta[String(c.id)] = {
+        hasMore: pageRes.hasMore,
+        nextCursor: pageRes.nextCursor,
+      };
+      for (const m of pageRes.messages) {
+        if (!msgSeen.has(String(m.id))) {
+          msgSeen.add(String(m.id));
+          messages.push(m);
+        }
+      }
+    }
+    // Include any snapshot messages for conversations beyond top 25
+    for (const m of snap.messengerMessages || []) {
+      if (convIds.has(String(m.conversationId || '')) && !msgSeen.has(String(m.id))) {
+        msgSeen.add(String(m.id));
+        messages.push(m);
+      }
+    }
+    messages.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    const bootStamp = await stampDeliveredReceipts({ fsAuth, snap, actor, messages });
+    const deliveredMessages = bootStamp.messages;
+    if (bootStamp.nextSnap) {
+      await writeSnap(bootStamp.nextSnap);
+    }
+
+    // Active group members for actor's group conversations
+    let groupMembers = (snap.groupMembers || []).filter(
+      (gm) => convIds.has(String(gm.groupId || gm.conversationId || ''))
+    );
+    if (fsAuth && conversations.some((c) => c.type === 'group')) {
+      const fsGm = await fsListCollection(fsAuth, 'group_members', 500).catch(() => []);
+      const gmMap = new Map();
+      for (const gm of groupMembers) gmMap.set(String(gm.id), gm);
+      for (const gm of fsGm) {
+        if (convIds.has(String(gm.conversationId || gm.groupId || ''))) gmMap.set(String(gm.id), gm);
+      }
+      groupMembers = Array.from(gmMap.values());
+    }
+
+    // Class Broadcasts scoped strictly to assignedClasses for Teachers
+    const teacherClassesNorm = new Set(
+      resolveAuthoritativeTeacherClasses(actor, snap, fsUsers).map((c) => normalizeClassToken(c))
+    );
+    const cbMap = new Map();
+    const cbSource = fsAuth
+      ? [...(await fsListCollection(fsAuth, 'class_broadcasts', 500).catch(() => [])), ...(snap.classBroadcasts || [])]
+      : snap.classBroadcasts || [];
+    for (const cb of cbSource) {
+      if (!cb?.id) continue;
+      if (isAdmin) {
+        cbMap.set(String(cb.id), cb);
+      } else if (actor.role === 'teacher') {
+        if (
+          cb.senderUid === actor.uid ||
+          cb.teacherUid === actor.uid ||
+          teacherClassesNorm.has(normalizeClassToken(cb.className))
+        ) {
+          cbMap.set(String(cb.id), cb);
+        }
+      } else {
+        const stu = (snap.students || []).find(
+          (s) => actorAliases.has(String(s.id || '')) || actorAliases.has(String(s.ownerUid || ''))
+        );
+        if (
+          (Array.isArray(cb.recipientUids) && cb.recipientUids.some((u) => actorAliases.has(String(u)))) ||
+          (stu &&
+            normalizeClassToken(stu.className) === normalizeClassToken(cb.className) &&
+            (!cb.section || normalizeClassToken(stu.section) === normalizeClassToken(cb.section)))
+        ) {
+          cbMap.set(String(cb.id), cb);
+        }
+      }
+    }
+    const classBroadcasts = Array.from(cbMap.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
     );
 
-    const groupMembers = (snap.groupMembers || []).filter((gm) => convIds.has(String(gm.groupId || '')));
-    const classBroadcasts = (snap.classBroadcasts || []).filter((cb) => {
-      if (isAdmin || cb.teacherUid === actor.uid) return true;
-      const stu = (snap.students || []).find((s) => actorAliases.has(String(s.id || '')) || actorAliases.has(String(s.ownerUid || '')));
-      if (stu && String(stu.className || '') === String(cb.className || '')) {
-        if (!cb.section || String(stu.section || '') === String(cb.section || '')) return true;
+    const blkMap = new Map();
+    for (const b of snap.blockedUsers || []) {
+      if (b.active !== false && actorAliases.has(String(b.blockerUid || ''))) blkMap.set(String(b.id), b);
+    }
+    if (fsAuth) {
+      const bRes = await fsRunQuery(fsAuth, {
+        from: [{ collectionId: 'blocked_users' }],
+        where: {
+          fieldFilter: { field: { fieldPath: 'blockerUid' }, op: 'EQUAL', value: { stringValue: String(actor.uid) } },
+        },
+        limit: 100,
+      });
+      if (bRes.ok) {
+        for (const b of bRes.docs) blkMap.set(String(b.id), b);
       }
-      return false;
-    });
-
-    const blockedUsers = (snap.blockedUsers || []).filter((b) => actorAliases.has(String(b.blockerUid || '')));
+    }
+    const blockedUsers = Array.from(blkMap.values());
     const blockedSenderSet = new Set(blockedUsers.filter((b) => b.active !== false).map((b) => String(b.blockedUid || '')));
 
-    const userNotifications = (snap.userNotifications || []).filter((n) => {
-      const matchRecipient =
-        actorAliases.has(String(n.recipientUid || '')) ||
-        (n.studentId && actor.linkedStudentIds.includes(String(n.studentId)));
-      if (!matchRecipient) return false;
+    const notifPage = await queryActorNotificationsPaginated({
+      fsAuth,
+      snap,
+      actor,
+      limit: 60,
+    });
+    const userNotifications = notifPage.notifications.filter((n) => {
       const isOfficial = n.isOfficialSchoolMessage || ['official_announcement', 'system', 'gate_in', 'gate_out', 'notice'].includes(String(n.category || ''));
       if (!isOfficial && blockedSenderSet.has(String(n.senderUid || ''))) return false;
-      return true;
+      return canActorAccessNotification(n, actor);
     });
 
-    const userPref = (snap.notificationPreferences || []).find((p) => actorAliases.has(String(p.uid || p.id || ''))) || {
+    let fsPref = null;
+    if (fsAuth) {
+      fsPref = await fsGetDoc(fsAuth, 'notification_preferences', String(actor.uid).replace(/[^a-zA-Z0-9_-]/g, '_')).catch(() => null);
+    }
+    const rawPref = fsPref || (snap.notificationPreferences || []).find((p) => actorAliases.has(String(p.uid || p.id || ''))) || {
       uid: actor.uid,
       soundEnabled: true,
-      soundPreset: 'default_chime',
-      volume: 0.75,
+      selectedPreset: 'default_chime',
+      volume: 75,
       muteAll: false,
       mutedCategories: [],
     };
-    const muteSettings = (snap.messageMuteSettings || []).filter((m) => actorAliases.has(String(m.ownerUid || '')));
+    const notificationPreference = toPreferenceDoc(rawPref, actor.uid);
+
+    const muteMap = new Map();
+    for (const m of snap.messageMuteSettings || []) {
+      if (actorAliases.has(String(m.ownerUid || ''))) muteMap.set(String(m.id), m);
+    }
+    if (fsAuth) {
+      const mRes = await fsRunQuery(fsAuth, {
+        from: [{ collectionId: 'message_mute_settings' }],
+        where: {
+          fieldFilter: { field: { fieldPath: 'ownerUid' }, op: 'EQUAL', value: { stringValue: String(actor.uid) } },
+        },
+        limit: 100,
+      });
+      if (mRes.ok) {
+        for (const m of mRes.docs) muteMap.set(String(m.id), m);
+      }
+    }
+    const muteSettings = Array.from(muteMap.values());
 
     const categoryUnreadCounts = {};
     let totalUnread = 0;
@@ -1117,203 +1320,426 @@ export async function handleCentralMessengerCf({
       }
     }
 
-    const schoolAnnouncements = isAdmin
-      ? (snap.schoolAnnouncements || [])
-      : (snap.schoolAnnouncements || []).filter((a) =>
-          userNotifications.some((un) => un.announcementId === a.id)
-        );
+    const annSource = fsAuth
+      ? [...(await fsListCollection(fsAuth, 'school_announcements', 300).catch(() => [])), ...(snap.schoolAnnouncements || [])]
+      : snap.schoolAnnouncements || [];
+    const annMap = new Map();
+    for (const a of annSource) if (a?.id) annMap.set(String(a.id), a);
+    const allAnns = Array.from(annMap.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    const schoolAnnouncements = isAdminOrHead
+      ? allAnns
+      : allAnns.filter((a) => userNotifications.some((un) => (un.relatedDocId || un.announcementId) === a.id));
+
+    const logsSource = isAdminOrHead || STAFF_ROLES_SET.has(actor.role)
+      ? fsAuth
+        ? [...(await fsListCollection(fsAuth, 'message_delivery_logs', 300).catch(() => [])), ...(snap.deliveryLogs || [])]
+        : snap.deliveryLogs || []
+      : [];
+    const dlogMap = new Map();
+    for (const lg of logsSource) if (lg?.id) dlogMap.set(String(lg.id), lg);
+    const deliveryLogs = Array.from(dlogMap.values())
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, 300);
 
     return jsonResp({
       ok: true,
+      storageMode: fsAuth ? 'firestore_documents' : 'kv_snapshot',
       actor: {
         uid: actor.uid,
         role: actor.role,
         displayName: actor.displayName,
         recordId: actor.recordId,
-        assignedClasses: actor.assignedClasses,
+        assignedClasses: resolveAuthoritativeTeacherClasses(actor, snap, fsUsers),
       },
       schoolPolicy: policy,
       conversations,
-      messages,
+      messages: deliveredMessages,
+      conversationMessageMeta,
+      notificationsMeta: { hasMore: notifPage.hasMore, nextCursor: notifPage.nextCursor },
       groupMembers,
       classBroadcasts,
       schoolAnnouncements,
       userNotifications,
-      notificationPreference: userPref,
+      notificationPreference,
       blockedUsers,
       muteSettings,
-      deliveryLogs: STAFF_ROLES_SET.has(actor.role) || isAdmin ? (snap.deliveryLogs || []).slice(0, 250) : [],
-      directory: buildDirectoryCf(actor, snap, policy),
+      deliveryLogs,
+      directory: buildDirectoryCf(actor, snap, policy, fsUsers),
       unreadCount: totalUnread,
       categoryUnreadCounts,
       syncedAt: new Date().toISOString(),
     });
   }
 
-  // 2. POST /central-messenger/conversation (Create DM or Group Chat)
+  // 1b. GET /central-messenger/messages?conversationId=...&cursor=...&limit=40 (Cursor Pagination)
+  if (method === 'GET' && route === '/central-messenger/messages') {
+    const url = new URL(request.url);
+    const conversationId = String(url.searchParams.get('conversationId') || '').trim();
+    const cursor = String(url.searchParams.get('cursor') || '').trim();
+    const limit = Number(url.searchParams.get('limit') || 40);
+    if (!conversationId) return jsonResp({ error: 'conversationId required.' }, 400);
+
+    let conv = (snap.conversations || []).find((c) => c.id === conversationId) || null;
+    if (!conv && fsAuth) {
+      conv = await fsGetDoc(fsAuth, 'conversations', conversationId).catch(() => null);
+    }
+    if (!conv) return jsonResp({ error: 'Conversation not found.' }, 404);
+    if (!canActorAccessConversation(conv, actor)) {
+      return jsonResp({ error: 'Access denied to this conversation.' }, 403);
+    }
+
+    const page = await queryConversationMessagesPaginated({
+      fsAuth,
+      snap,
+      actor,
+      conversationId,
+      cursor,
+      limit,
+    });
+    const stampRes = await stampDeliveredReceipts({ fsAuth, snap, actor, messages: page.messages });
+    if (stampRes.nextSnap) {
+      await writeSnap(stampRes.nextSnap);
+    }
+    return jsonResp({ ok: true, ...page, messages: stampRes.messages });
+  }
+
+  // 1c. GET /central-messenger/notifications?cursor=...&limit=40&category=...
+  if (method === 'GET' && route === '/central-messenger/notifications') {
+    const url = new URL(request.url);
+    const cursor = String(url.searchParams.get('cursor') || '').trim();
+    const limit = Number(url.searchParams.get('limit') || 40);
+    const category = String(url.searchParams.get('category') || '').trim();
+    const page = await queryActorNotificationsPaginated({
+      fsAuth,
+      snap,
+      actor,
+      cursor,
+      limit,
+      category,
+    });
+    return jsonResp({ ok: true, ...page });
+  }
+
+  // 1d. GET /central-messenger/sync?since=... (Incremental Background Delta Sync)
+  if (method === 'GET' && route === '/central-messenger/sync') {
+    const url = new URL(request.url);
+    const since = String(url.searchParams.get('since') || '').trim();
+    const delta = await queryMessengerDeltaSync({ fsAuth, snap, actor, since });
+    if (delta._stampedSnap) {
+      await writeSnap(delta._stampedSnap);
+    }
+    const { _stampedSnap, ...cleanDelta } = delta;
+    return jsonResp(cleanDelta);
+  }
+
+  // 1e. GET /central-messenger/migration-status & POST /central-messenger/migrate-backfill
+  if (method === 'GET' && route === '/central-messenger/migration-status') {
+    if (!isAdminOrHead) {
+      return jsonResp({ error: 'Admin or Head Teacher authorization required.' }, 403);
+    }
+    const dryReport = await runHistoricalBackfill({ fsAuth, snap, dryRun: true });
+    let firestoreCounts = null;
+    if (fsAuth) {
+      const [cDocs, mDocs, nDocs, bDocs, aDocs] = await Promise.all([
+        fsListCollection(fsAuth, 'conversations', 1500).catch(() => []),
+        fsListCollection(fsAuth, 'messenger_messages', 1500).catch(() => []),
+        fsListCollection(fsAuth, 'user_notifications', 1500).catch(() => []),
+        fsListCollection(fsAuth, 'class_broadcasts', 1000).catch(() => []),
+        fsListCollection(fsAuth, 'school_announcements', 500).catch(() => []),
+      ]);
+      firestoreCounts = {
+        conversations: cDocs.length,
+        messages: mDocs.length,
+        userNotifications: nDocs.length,
+        classBroadcasts: bDocs.length,
+        schoolAnnouncements: aDocs.length,
+      };
+    }
+    return jsonResp({ ok: true, ...dryReport, firestoreCounts });
+  }
+
+  if (method === 'POST' && route === '/central-messenger/migrate-backfill') {
+    if (!isAdmin) {
+      return jsonResp({ error: 'School Admin or Super Admin required to execute historical migration.' }, 403);
+    }
+    const report = await runHistoricalBackfill({
+      fsAuth,
+      snap,
+      writeSnap,
+      dryRun: Boolean(body.dryRun),
+    });
+    return jsonResp({ ok: true, report });
+  }
+
+  // 2. POST /central-messenger/conversation (Direct & Active Group Chat Creation)
   if (method === 'POST' && route === '/central-messenger/conversation') {
     const type = body.type === 'group' ? 'group' : 'direct';
     const nowIso = new Date().toISOString();
     const conversations = [...(snap.conversations || [])];
-    const groupMembers = [...(snap.groupMembers || [])];
 
-    if (type === 'direct') {
-      const targetUid = String(body.targetUid || '').trim();
-      const targetRole = String(body.targetRole || 'teacher').trim();
-      const targetName = String(body.targetName || 'User').trim().slice(0, 120);
-      if (!targetUid) return jsonResp({ error: 'targetUid required.' }, 400);
-      if (!canInitiatePersonalChatCf(actor.role, targetRole, policy)) {
-        return jsonResp({ error: 'Personal messaging between your role and this user is restricted by school policy.' }, 403);
+    if (type === 'group') {
+      if (!canCreateGroupChatCf(actor.role, policy)) {
+        return jsonResp({ error: 'আপনার রোলের জন্য নতুন গ্রুপ তৈরি করার অনুমতি নেই।' }, 403);
+      }
+      const titleCheck = validateTextOnlyServer(body.title || body.name || '', null, 25);
+      if (!titleCheck.ok) {
+        return jsonResp({ error: `Group name: ${titleCheck.error}` }, 400);
+      }
+      const rawMembers = Array.isArray(body.members)
+        ? body.members
+        : Array.isArray(body.memberUids)
+          ? body.memberUids.map((u) => ({ uid: String(u || '') }))
+          : [];
+      const participantUids = [actor.uid];
+      const participantNames = { [actor.uid]: actor.displayName };
+      const participantRoles = { [actor.uid]: actor.role };
+      const unreadByUid = { [actor.uid]: 0 };
+
+      for (const rm of rawMembers) {
+        const mUid = String(rm?.uid || '').trim();
+        if (!mUid || mUid === actor.uid || participantUids.includes(mUid)) continue;
+        const mRole = String(rm?.role || 'teacher').trim();
+        const mName = String(rm?.name || mUid).trim().slice(0, 120);
+        const teacherCheck = canTeacherDirectMessageTarget(actor, mUid, mRole, snap, fsUsers);
+        if (!teacherCheck.allowed) {
+          return jsonResp({ error: teacherCheck.error || `Cannot add ${mName}: outside your assigned classes.` }, 403);
+        }
+        participantUids.push(mUid);
+        participantNames[mUid] = mName;
+        participantRoles[mUid] = mRole;
+        unreadByUid[mUid] = 0;
       }
 
-      const convId = makeDirectConversationId(actor.uid, targetUid);
-      const existing = conversations.find((c) => c.id === convId);
-      if (existing) {
-        return jsonResp({ ok: true, conversation: existing });
+      if (participantUids.length < 2) {
+        return jsonResp({ error: 'গ্রুপ তৈরি করতে কমপক্ষে আরও একজন সদস্য নির্বাচন করুন।' }, 400);
       }
-      const newConv = {
-        id: convId,
+
+      const convId = safeId(`grp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 'grp');
+      const convPayload = toConversationDoc({
+        type: 'group',
+        title: titleCheck.text,
+        participantUids,
+        participantNames,
+        participantRoles,
+        adminUids: [actor.uid],
+        unreadByUid,
+        lastMessageText: '',
+        lastMessageAt: nowIso,
+        lastSenderUid: actor.uid,
+        lastSenderName: actor.displayName,
+        version: 1,
+        serverSyncTime: nowIso,
+        createdBy: actor.uid,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const newConv = { id: convId, ...convPayload };
+      conversations.unshift(newConv);
+
+      const fsWrites = [{ collection: 'conversations', docId: convId, data: convPayload, currentDocument: { exists: false } }];
+      const newMembers = [];
+      for (const pUid of participantUids) {
+        const gmId = safeId(`gm_${convId}_${pUid}`, 'gm');
+        const gmPayload = toGroupMemberDoc({
+          conversationId: convId,
+          groupId: convId,
+          uid: pUid,
+          name: participantNames[pUid] || pUid,
+          role: participantRoles[pUid] || 'teacher',
+          groupRole: pUid === actor.uid ? 'admin' : 'member',
+          addedBy: actor.uid,
+          joinedAt: nowIso,
+          serverSyncTime: nowIso,
+        });
+        newMembers.push({ id: gmId, ...gmPayload });
+        fsWrites.push({ collection: 'group_members', docId: gmId, data: gmPayload });
+      }
+
+      const nextGroupMembers = [...newMembers, ...(snap.groupMembers || [])];
+      if (fsAuth) {
+        await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+      }
+      await writeSnap({ ...snap, conversations, groupMembers: nextGroupMembers });
+      return jsonResp({ ok: true, conversation: newConv, groupMembers: newMembers });
+    }
+
+    const targetUid = String(body.targetUid || '').trim();
+    const targetRole = String(body.targetRole || 'teacher').trim();
+    const targetName = String(body.targetName || 'User').trim().slice(0, 120);
+    if (!targetUid) return jsonResp({ error: 'targetUid required.' }, 400);
+    if (!canInitiatePersonalChatCf(actor.role, targetRole, policy)) {
+      return jsonResp({ error: 'Personal messaging between your role and this user is restricted by school policy.' }, 403);
+    }
+
+    // Enforce Teacher assignedClass restriction on direct chats with students/parents
+    const teacherCheck = canTeacherDirectMessageTarget(actor, targetUid, targetRole, snap, fsUsers);
+    if (!teacherCheck.allowed) {
+      return jsonResp({ error: teacherCheck.error || 'Permission denied outside assigned classes.' }, 403);
+    }
+
+    const convId = makeDirectConversationId(actor.uid, targetUid);
+    let existing = conversations.find((c) => c.id === convId);
+    if (!existing && fsAuth) {
+      existing = await fsGetDoc(fsAuth, 'conversations', convId).catch(() => null);
+    }
+    if (existing) {
+      return jsonResp({ ok: true, conversation: existing });
+    }
+    const participantUids = [actor.uid, targetUid];
+    const newConv = {
+      id: convId,
+      ...toConversationDoc({
         type: 'direct',
-        participantUids: [actor.uid, targetUid],
+        title: `${actor.displayName} & ${targetName}`,
+        deskScope: deriveDeskScope(participantUids),
+        participantUids,
         participantNames: { [actor.uid]: actor.displayName, [targetUid]: targetName },
         participantRoles: { [actor.uid]: actor.role, [targetUid]: targetRole },
         lastMessageText: '',
         lastMessageAt: nowIso,
         unreadByUid: { [actor.uid]: 0, [targetUid]: 0 },
+        version: 1,
+        serverSyncTime: nowIso,
         createdBy: actor.uid,
         createdAt: nowIso,
         updatedAt: nowIso,
-      };
-      conversations.unshift(newConv);
-      await writeSnap({ ...snap, conversations });
-      await syncDocToFirestoreBestEffort(env, 'conversations', convId, newConv, actor.idToken);
-      return jsonResp({ ok: true, conversation: newConv });
-    }
-
-    // Group creation (Admin, Teacher, Staff per policy)
-    if (!isAdmin && !STAFF_ROLES_SET.has(actor.role)) {
-      return jsonResp({ error: 'Only authorized staff or admins can create groups.' }, 403);
-    }
-    if (!isAdmin && policy.allowStaffGroupChat === false) {
-      return jsonResp({ error: 'Group messaging is disabled by School Admin.' }, 403);
-    }
-
-    const titleCheck = validateTextOnlyServer(body.title || '', null, 20);
-    if (!titleCheck.ok) return jsonResp({ error: `Group name: ${titleCheck.error}` }, 400);
-
-    const memberIdsRaw = Array.isArray(body.memberUids) ? body.memberUids.map((x) => String(x || '').trim()).filter(Boolean) : [];
-    const participantUids = Array.from(new Set([actor.uid, ...memberIdsRaw])).slice(0, 100);
-    const groupId = safeId(`group_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 'group');
-
-    const newGroup = {
-      id: groupId,
-      type: 'group',
-      title: titleCheck.text.slice(0, 80),
-      participantUids,
-      adminUids: [actor.uid],
-      moderatorUids: [],
-      participantNames: body.participantNames && typeof body.participantNames === 'object'
-        ? { ...body.participantNames, [actor.uid]: actor.displayName }
-        : { [actor.uid]: actor.displayName },
-      lastMessageText: '',
-      lastMessageAt: nowIso,
-      unreadByUid: {},
-      createdBy: actor.uid,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+      }),
     };
-
-    for (const mUid of participantUids) {
-      const gmId = safeId(`${groupId}__${mUid}`, 'gm');
-      const gm = {
-        id: gmId,
-        groupId,
-        uid: mUid,
-        displayName: String(newGroup.participantNames[mUid] || mUid),
-        role: mUid === actor.uid ? 'admin' : 'member',
-        addedBy: actor.uid,
-        joinedAt: nowIso,
-      };
-      groupMembers.unshift(gm);
-      await syncDocToFirestoreBestEffort(env, 'group_members', gmId, gm, actor.idToken);
-    }
-
-    conversations.unshift(newGroup);
-    await writeSnap({ ...snap, conversations, groupMembers });
-    await syncDocToFirestoreBestEffort(env, 'conversations', groupId, newGroup, actor.idToken);
-    return jsonResp({ ok: true, conversation: newGroup });
+    conversations.unshift(newConv);
+    await writeSnap({ ...snap, conversations });
+    await syncDocToFirestoreBestEffort(env, 'conversations', convId, newConv, actor.idToken);
+    return jsonResp({ ok: true, conversation: newConv });
   }
 
-  // 3. POST /central-messenger/group-member (Add/Remove/Moderator)
+  // 3. POST /central-messenger/group-member (Add/Remove/Set Role/Leave Active Group)
   if (method === 'POST' && route === '/central-messenger/group-member') {
-    const groupId = String(body.groupId || '').trim();
-    const targetUid = String(body.targetUid || '').trim();
-    const action = String(body.action || 'add');
-    if (!groupId || !targetUid) return jsonResp({ error: 'groupId and targetUid required.' }, 400);
+    const conversationId = String(body.conversationId || body.groupId || '').trim();
+    const action = ['add', 'remove', 'set_role', 'leave'].includes(String(body.action))
+      ? String(body.action)
+      : 'add';
+    const targetUid = action === 'leave' ? actor.uid : String(body.targetUid || '').trim();
+    if (!conversationId || !targetUid) {
+      return jsonResp({ error: 'conversationId and targetUid are required.' }, 400);
+    }
 
     const conversations = [...(snap.conversations || [])];
-    const gIdx = conversations.findIndex((c) => c.id === groupId && c.type === 'group');
-    if (gIdx < 0) return jsonResp({ error: 'Group not found.' }, 404);
-
-    const group = { ...conversations[gIdx] };
-    const adminSet = new Set(Array.isArray(group.adminUids) ? group.adminUids : [group.createdBy]);
-    const modSet = new Set(Array.isArray(group.moderatorUids) ? group.moderatorUids : []);
-    if (!isAdmin && !adminSet.has(actor.uid) && !modSet.has(actor.uid)) {
-      return jsonResp({ error: 'Group admin/moderator permission required.' }, 403);
+    const convIdx = conversations.findIndex((c) => c.id === conversationId);
+    let conv = convIdx >= 0 ? { ...conversations[convIdx] } : null;
+    if (!conv && fsAuth) {
+      conv = await fsGetDoc(fsAuth, 'conversations', conversationId).catch(() => null);
+    }
+    if (!conv || conv.type !== 'group') {
+      return jsonResp({ error: 'Group conversation not found.' }, 404);
     }
 
-    const parts = new Set(Array.isArray(group.participantUids) ? group.participantUids : []);
-    const pNames = { ...(group.participantNames || {}) };
-    let groupMembers = [...(snap.groupMembers || [])];
+    const existingAdmins = new Set(
+      Array.isArray(conv.adminUids) && conv.adminUids.length > 0
+        ? conv.adminUids.map(String)
+        : conv.createdBy
+          ? [String(conv.createdBy)]
+          : []
+    );
+    const isGroupAdmin = existingAdmins.has(actor.uid) || isAdminOrHead;
+    if (action !== 'leave' && !isGroupAdmin) {
+      return jsonResp({ error: 'শুধু গ্রুপ অ্যাডমিন বা স্কুল প্রধান সদস্য পরিবর্তন করতে পারবেন।' }, 403);
+    }
+    if (action === 'leave' && !canActorAccessConversation(conv, actor)) {
+      return jsonResp({ error: 'You are not a member of this group.' }, 403);
+    }
+
     const nowIso = new Date().toISOString();
+    let participantUids = Array.isArray(conv.participantUids) ? [...conv.participantUids.map(String)] : [];
+    const participantNames = { ...(conv.participantNames || {}) };
+    const participantRoles = { ...(conv.participantRoles || {}) };
+    const unreadByUid = { ...(conv.unreadByUid || {}) };
+    let groupMembers = [...(snap.groupMembers || [])];
+    const fsWrites = [];
+    const gmId = safeId(`gm_${conversationId}_${targetUid}`, 'gm');
 
-    if (action === 'remove') {
-      parts.delete(targetUid);
-      adminSet.delete(targetUid);
-      modSet.delete(targetUid);
-      groupMembers = groupMembers.filter((gm) => !(gm.groupId === groupId && gm.uid === targetUid));
-    } else if (action === 'set_moderator') {
-      if (!isAdmin && !adminSet.has(actor.uid)) {
-        return jsonResp({ error: 'Only group admin can promote moderators.' }, 403);
+    if (action === 'add') {
+      const targetName = String(body.targetName || targetUid).trim().slice(0, 120);
+      const targetRole = String(body.targetRole || 'teacher').trim();
+      const teacherCheck = canTeacherDirectMessageTarget(actor, targetUid, targetRole, snap, fsUsers);
+      if (!teacherCheck.allowed) {
+        return jsonResp({ error: teacherCheck.error || 'Cannot add member outside assigned classes.' }, 403);
       }
-      if (body.isModerator) modSet.add(targetUid);
-      else modSet.delete(targetUid);
-      groupMembers = groupMembers.map((gm) =>
-        gm.groupId === groupId && gm.uid === targetUid ? { ...gm, role: body.isModerator ? 'moderator' : 'member' } : gm
-      );
-    } else {
-      parts.add(targetUid);
-      if (body.targetName) pNames[targetUid] = String(body.targetName).slice(0, 120);
-      const gmId = safeId(`${groupId}__${targetUid}`, 'gm');
-      if (!groupMembers.some((gm) => gm.groupId === groupId && gm.uid === targetUid)) {
-        const gm = {
-          id: gmId,
-          groupId,
-          uid: targetUid,
-          displayName: String(body.targetName || targetUid),
-          role: 'member',
-          addedBy: actor.uid,
-          joinedAt: nowIso,
-        };
-        groupMembers.unshift(gm);
-        await syncDocToFirestoreBestEffort(env, 'group_members', gmId, gm, actor.idToken);
-      }
+      if (!participantUids.includes(targetUid)) participantUids.push(targetUid);
+      participantNames[targetUid] = targetName;
+      participantRoles[targetUid] = targetRole;
+      if (unreadByUid[targetUid] === undefined) unreadByUid[targetUid] = 0;
+
+      const gmPayload = toGroupMemberDoc({
+        conversationId,
+        groupId: conversationId,
+        uid: targetUid,
+        name: targetName,
+        role: targetRole,
+        groupRole: body.groupRole === 'admin' ? 'admin' : 'member',
+        addedBy: actor.uid,
+        joinedAt: nowIso,
+        serverSyncTime: nowIso,
+      });
+      if (body.groupRole === 'admin') existingAdmins.add(targetUid);
+      groupMembers = [{ id: gmId, ...gmPayload }, ...groupMembers.filter((m) => m.id !== gmId)];
+      fsWrites.push({ collection: 'group_members', docId: gmId, data: gmPayload });
+    } else if (action === 'remove' || action === 'leave') {
+      participantUids = participantUids.filter((u) => u !== targetUid);
+      existingAdmins.delete(targetUid);
+      delete unreadByUid[targetUid];
+      groupMembers = groupMembers.filter((m) => !(String(m.conversationId || m.groupId) === conversationId && String(m.uid) === targetUid));
+      fsWrites.push({ type: 'delete', collection: 'group_members', docId: gmId });
+    } else if (action === 'set_role') {
+      const nextRole = body.groupRole === 'admin' ? 'admin' : 'member';
+      if (nextRole === 'admin') existingAdmins.add(targetUid);
+      else existingAdmins.delete(targetUid);
+      const gmPayload = toGroupMemberDoc({
+        conversationId,
+        groupId: conversationId,
+        uid: targetUid,
+        name: participantNames[targetUid] || targetUid,
+        role: participantRoles[targetUid] || 'teacher',
+        groupRole: nextRole,
+        addedBy: actor.uid,
+        joinedAt: nowIso,
+        serverSyncTime: nowIso,
+      });
+      groupMembers = [{ id: gmId, ...gmPayload }, ...groupMembers.filter((m) => m.id !== gmId)];
+      fsWrites.push({ collection: 'group_members', docId: gmId, data: gmPayload });
     }
 
-    group.participantUids = Array.from(parts);
-    group.adminUids = Array.from(adminSet);
-    group.moderatorUids = Array.from(modSet);
-    group.participantNames = pNames;
-    group.updatedAt = nowIso;
-    conversations[gIdx] = group;
+    const updatedConvPayload = toConversationDoc({
+      ...conv,
+      participantUids: participantUids.length > 0 ? participantUids : [actor.uid],
+      participantNames,
+      participantRoles,
+      adminUids: Array.from(existingAdmins),
+      unreadByUid,
+      version: Number(conv.version || 1) + 1,
+      serverSyncTime: nowIso,
+      updatedAt: nowIso,
+    });
+    const updatedConv = { id: conversationId, ...updatedConvPayload };
+    if (convIdx >= 0) conversations[convIdx] = updatedConv;
+    else conversations.unshift(updatedConv);
+    fsWrites.push({ collection: 'conversations', docId: conversationId, data: updatedConvPayload });
 
+    if (fsAuth) {
+      await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+    }
     await writeSnap({ ...snap, conversations, groupMembers });
-    await syncDocToFirestoreBestEffort(env, 'conversations', groupId, group, actor.idToken);
-    return jsonResp({ ok: true, group });
+    return jsonResp({
+      ok: true,
+      conversation: updatedConv,
+      groupMembers: groupMembers.filter((m) => String(m.conversationId || m.groupId) === conversationId),
+    });
   }
 
-  // 4. POST /central-messenger/send (Personal DM, Group Chat, Teacher Class Broadcast — STRICT TEXT ONLY <= 200 WORDS)
+  // 4. POST /central-messenger/send (Personal DM, Active Group Chat & Teacher Class Broadcast)
   if (method === 'POST' && route === '/central-messenger/send') {
+    const kind = body.kind === 'class_broadcast' ? 'class_broadcast' : body.kind === 'group' ? 'group' : 'direct';
+
     const check = validateTextOnlyServer(body.text, body, 200);
     if (!check.ok) {
       return jsonResp({ error: check.error, wordCount: check.wordCount }, 400);
@@ -1324,13 +1750,15 @@ export async function handleCentralMessengerCf({
     const eventTime = typeof body.clientCreatedAt === 'string' && body.clientCreatedAt ? body.clientCreatedAt : nowIso;
     const messages = [...(snap.messengerMessages || [])];
 
-    // Deduplicate offline/retry double-submissions by clientMessageId
-    const existingDup = messages.find((m) => m.clientMessageId === clientMessageId || m.id === clientMessageId);
+    // Deduplicate offline/retry double-submissions by clientMessageId (snapshot + Firestore)
+    let existingDup = messages.find((m) => m.clientMessageId === clientMessageId || m.id === clientMessageId);
+    if (!existingDup && fsAuth) {
+      existingDup = await fsGetDoc(fsAuth, 'messenger_messages', clientMessageId).catch(() => null);
+    }
     if (existingDup) {
       return jsonResp({ ok: true, deduplicated: true, message: existingDup });
     }
 
-    const kind = body.kind === 'class_broadcast' ? 'class_broadcast' : body.kind === 'group' ? 'group' : 'direct';
     const conversations = [...(snap.conversations || [])];
     const userNotifs = [...(snap.userNotifications || [])];
     const deliveryLogs = [...(snap.deliveryLogs || [])];
@@ -1346,9 +1774,15 @@ export async function handleCentralMessengerCf({
       const includeParents = Boolean(body.includeParents) && policy.allowTeacherClassBroadcastParentCopy !== false;
       if (!className) return jsonResp({ error: 'Class selection is required.' }, 400);
 
+      // Deduplicate broadcast retry by clientMessageId
+      if (classBroadcasts.some((cb) => cb.clientMessageId === clientMessageId)) {
+        return jsonResp({ ok: true, deduplicated: true });
+      }
+
       if (!isAdmin) {
-        const allowed = actor.assignedClasses || [];
-        if (allowed.length > 0 && !allowed.includes(className)) {
+        const assigned = resolveAuthoritativeTeacherClasses(actor, snap, fsUsers);
+        const assignedNorm = new Set(assigned.map((c) => normalizeClassToken(c)));
+        if (assignedNorm.size === 0 || !assignedNorm.has(normalizeClassToken(className))) {
           return jsonResp({ error: `Permission denied: you are not assigned to ${className}.` }, 403);
         }
       }
@@ -1357,53 +1791,67 @@ export async function handleCentralMessengerCf({
         (s) =>
           s.status !== 'Transferred' &&
           s.status !== 'Archived' &&
-          String(s.className || '') === className &&
-          (!section || String(s.section || '') === section)
+          normalizeClassToken(s.className) === normalizeClassToken(className) &&
+          (!section || normalizeClassToken(s.section) === normalizeClassToken(section))
       );
       if (matchingStudents.length === 0) {
         return jsonResp({ error: 'No active students found in the selected class/section.' }, 400);
       }
 
       const bcId = safeId(`bc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 'bc');
-      const recipientUids = [];
+      const bcConvId = safeId(`cb_${normalizeClassToken(className)}_${normalizeClassToken(section || 'all')}`, 'cb');
+      const resolvedRec = resolveVerifiedRecipientsForStudents(matchingStudents, snap, fsUsers, includeParents);
       const tokenSet = new Set();
+      const fsWrites = [];
 
+      const recipientRoleMap = new Map();
+      const studentIdByUid = new Map();
+      for (const sUid of resolvedRec.studentUids) recipientRoleMap.set(sUid, 'student');
+      for (const gUid of resolvedRec.guardianUids) recipientRoleMap.set(gUid, 'parent');
       for (const stu of matchingStudents) {
         const sUid = String(stu.ownerUid || `cred_student_${stu.id}`);
-        recipientUids.push({ uid: sUid, role: 'student', studentId: String(stu.id) });
-        if (includeParents && (stu.parentUid || stu.guardianName)) {
-          const pUid = String(stu.parentUid || `cred_parent_parent_${stu.id}`);
-          recipientUids.push({ uid: pUid, role: 'parent', studentId: String(stu.id) });
-        }
+        studentIdByUid.set(sUid, String(stu.id));
       }
 
+      const broadcastPayload = toClassBroadcastDoc({
+        clientMessageId,
+        conversationId: bcConvId,
+        className,
+        section,
+        senderUid: actor.uid,
+        senderName: actor.displayName,
+        senderRole: actor.role,
+        text: check.text,
+        wordCount: check.wordCount,
+        includeParentsCopy: includeParents,
+        recipientCount: resolvedRec.recipientCount,
+        recipientUids: resolvedRec.recipientUids,
+        eventTime,
+        serverSyncTime: nowIso,
+        createdAt: nowIso,
+      });
       const broadcastRec = {
         id: bcId,
         teacherUid: actor.uid,
         teacherName: actor.displayName,
-        className,
-        section,
         includeParents,
-        recipientCount: recipientUids.length,
-        text: check.text,
-        wordCount: check.wordCount,
-        clientMessageId,
-        eventTime,
-        serverSyncTime: nowIso,
-        createdAt: nowIso,
+        skippedUnlinkedStudents: resolvedRec.skippedUnlinkedStudents,
+        ...broadcastPayload,
       };
       classBroadcasts.unshift(broadcastRec);
-      await syncDocToFirestoreBestEffort(env, 'class_broadcasts', bcId, broadcastRec, actor.idToken);
+      fsWrites.push({ collection: 'class_broadcasts', docId: bcId, data: broadcastPayload, currentDocument: { exists: false } });
 
-      for (const r of recipientUids) {
-        const unId = safeId(`un_${bcId}_${r.uid}`, 'un');
-        const unItem = {
-          id: unId,
-          broadcastId: bcId,
-          recipientUid: r.uid,
-          recipientRole: r.role,
-          studentId: r.studentId,
+      for (const rUid of resolvedRec.recipientUids) {
+        const unId = safeId(`un_${bcId}_${rUid}`, 'un');
+        const rRole = recipientRoleMap.get(rUid) || 'student';
+        const stuId = studentIdByUid.get(rUid) || '';
+        const unPayload = toUserNotificationDoc({
+          relatedDocId: bcId,
+          recipientUid: rUid,
+          recipientRole: rRole,
+          studentId: stuId,
           category: 'class_broadcast',
+          messageTypeKey: 'class_broadcast',
           titleBn: `শ্রেণি বার্তা (${className}${section ? ` - ${section}` : ''})`,
           titleEn: `Class Broadcast (${className}${section ? ` - ${section}` : ''})`,
           bodyBn: check.text,
@@ -1416,21 +1864,22 @@ export async function handleCentralMessengerCf({
           popupDismissed: false,
           read: false,
           deliveryStatus: 'Sent',
+          dedupeKey: `${clientMessageId}_${rUid}`,
           eventTime,
           serverSyncTime: nowIso,
           createdAt: nowIso,
-        };
-        userNotifs.unshift(unItem);
-        await syncDocToFirestoreBestEffort(env, 'user_notifications', unId, unItem, actor.idToken);
+        });
+        userNotifs.unshift({ id: unId, broadcastId: bcId, ...unPayload });
+        fsWrites.push({ collection: 'user_notifications', docId: unId, data: unPayload, currentDocument: { exists: false } });
 
-        const prefState = resolveNotificationTargetsMuteAndPush(snap, r.uid, actor.uid, 'class_broadcast');
+        const prefState = resolveNotificationTargetsMuteAndPush(snap, rUid, actor.uid, 'class_broadcast');
         if (!prefState.suppressPush) {
-          collectTargetPushTokens(snap, [r.uid], [r.studentId]).forEach((t) => tokenSet.add(t));
+          collectTargetPushTokens(snap, [rUid], stuId ? [stuId] : []).forEach((t) => tokenSet.add(t));
         }
       }
 
       let pushRes = { status: 'None', sentCount: 0, failedCount: 0, invalidTokens: [] };
-      let workingSnap = { ...snap, classBroadcasts, userNotifications: userNotifs.slice(0, 800) };
+      let workingSnap = { ...snap, classBroadcasts, userNotifications: userNotifs };
       if (tokenSet.size > 0 && snap.settings?.pushEnabled !== false) {
         pushRes = await dispatchPushDetailedCf(env, Array.from(tokenSet), {
           title: `${className} — ${actor.displayName}`,
@@ -1442,26 +1891,33 @@ export async function handleCentralMessengerCf({
       }
 
       const dlogId = safeId(`dlog_${bcId}`, 'dlog');
-      const dlog = {
-        id: dlogId,
-        messageType: 'class_broadcast',
+      const dlogPayload = toDeliveryLogDoc({
+        messageTypeKey: 'class_broadcast',
         category: 'class_broadcast',
-        recipientName: `${className}${section ? ` (${section})` : ''} — ${recipientUids.length} recipients`,
-        channel: 'in_app_push',
+        recipientName: `${className}${section ? ` (${section})` : ''} — ${resolvedRec.recipientCount} recipients`,
+        channel: pushRes.status === 'Sent' ? 'web_push' : 'in_app',
         status: pushRes.status === 'Failed' ? 'Failed' : 'Sent',
         bodyPreview: check.text.slice(0, 200),
+        dedupeKey: clientMessageId,
         eventTime,
         serverSyncTime: nowIso,
+        createdByUid: actor.uid,
         createdAt: nowIso,
-      };
+        updatedAt: nowIso,
+      });
+      const dlog = { id: dlogId, ...dlogPayload };
       deliveryLogs.unshift(dlog);
-      await syncDocToFirestoreBestEffort(env, 'message_delivery_logs', dlogId, dlog, actor.idToken);
+      fsWrites.push({ collection: 'message_delivery_logs', docId: dlogId, data: dlogPayload });
 
-      await writeSnap({ ...workingSnap, deliveryLogs: deliveryLogs.slice(0, 500) });
+      if (fsAuth) {
+        await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+      }
+      await writeSnap({ ...workingSnap, deliveryLogs });
       return jsonResp({
         ok: true,
         broadcast: broadcastRec,
-        recipientCount: recipientUids.length,
+        recipientCount: resolvedRec.recipientCount,
+        skippedUnlinkedStudents: resolvedRec.skippedUnlinkedStudents,
         pushStatus: pushRes.status,
       });
     }
@@ -1469,24 +1925,35 @@ export async function handleCentralMessengerCf({
     // Case B: Direct or Group Conversation Message
     const conversationId = String(body.conversationId || '').trim();
     if (!conversationId) return jsonResp({ error: 'conversationId required.' }, 400);
-    const convIdx = conversations.findIndex((c) => c.id === conversationId);
-    if (convIdx < 0) return jsonResp({ error: 'Conversation not found.' }, 404);
-    const conv = { ...conversations[convIdx] };
-    const participants = Array.isArray(conv.participantUids) ? conv.participantUids.map((x) => String(x)) : [];
+    let convIdx = conversations.findIndex((c) => c.id === conversationId);
+    let conv = convIdx >= 0 ? { ...conversations[convIdx] } : null;
+    if (!conv && fsAuth) {
+      conv = await fsGetDoc(fsAuth, 'conversations', conversationId).catch(() => null);
+    }
+    if (!conv) return jsonResp({ error: 'Conversation not found.' }, 404);
 
-    if (!participants.some((p) => actorAliases.has(p)) && !isAdmin) {
+    if (!canActorAccessConversation(conv, actor)) {
       return jsonResp({ error: 'You are not a member of this conversation.' }, 403);
     }
 
+    const isGroupConv = conv.type === 'group';
+    const participants = Array.isArray(conv.participantUids) ? conv.participantUids.map((x) => String(x)) : [];
     const otherRecipients = participants.filter((p) => !actorAliases.has(p));
-    if (conv.type === 'direct') {
+
+    if (!isGroupConv) {
+      // Teacher assignedClass & block enforcement strictly for direct targets
       for (const peerUid of otherRecipients) {
-        const blk = getBlockedSetForPair(snap, actor.uid, peerUid);
+        const peerRole = String(conv.participantRoles?.[peerUid] || '');
+        const tCheck = canTeacherDirectMessageTarget(actor, peerUid, peerRole, snap, fsUsers);
+        if (!tCheck.allowed) {
+          return jsonResp({ error: tCheck.error || 'Teachers can only message students/guardians in their assigned classes.' }, 403);
+        }
+        const blk = getBlockedSetForPair(snap, actorAliases, peerUid);
         if (blk) {
           return jsonResp(
             {
               error:
-                blk.blockerUid === actor.uid
+                actorAliases.has(String(blk.blockerUid || ''))
                   ? 'You have blocked this user. Unblock them to send personal messages.'
                   : 'Cannot send message because this recipient has blocked personal messages.',
             },
@@ -1497,55 +1964,84 @@ export async function handleCentralMessengerCf({
     }
 
     const msgId = clientMessageId;
-    const msgObj = {
-      id: msgId,
+    const msgCategory = isGroupConv ? 'group' : 'personal';
+    const msgPayload = toMessageDoc({
       clientMessageId,
       conversationId,
-      category: conv.type === 'group' ? 'group' : 'personal',
+      conversationType: isGroupConv ? 'group' : 'direct',
       senderUid: actor.uid,
       senderName: actor.displayName,
       senderRole: actor.role,
       text: check.text,
       wordCount: check.wordCount,
-      contentType: 'text',
+      category: msgCategory,
+      deliveryStatus: 'sent',
+      deliveredToUids: [actor.uid],
       readByUids: [actor.uid],
+      readAtByUid: { [actor.uid]: nowIso },
+      read: false,
+      clientCreatedAt: eventTime,
       eventTime,
       serverSyncTime: nowIso,
       createdAt: eventTime,
-    };
-    messages.push(msgObj);
-    await syncDocToFirestoreBestEffort(env, 'messenger_messages', msgId, msgObj, actor.idToken);
+    });
+    const msgObj = { id: msgId, ...msgPayload };
+
+    if (fsAuth) {
+      // Atomic idempotent message creation (prevents duplicate inserts on retry / race)
+      const msgWriteRes = await syncMessengerWritesBestEffort(fsAuth, [
+        { collection: 'messenger_messages', docId: msgId, data: msgPayload, currentDocument: { exists: false } },
+      ]);
+      if (msgWriteRes.duplicate) {
+        return jsonResp({ ok: true, deduplicated: true, message: msgObj });
+      }
+    }
 
     const unreadByUid = { ...(conv.unreadByUid || {}) };
     const tokenSet = new Set();
     for (const rUid of otherRecipients) {
       unreadByUid[rUid] = Number(unreadByUid[rUid] || 0) + 1;
-      const prefState = resolveNotificationTargetsMuteAndPush(snap, rUid, actor.uid, msgObj.category, conversationId);
+      const prefState = resolveNotificationTargetsMuteAndPush(snap, rUid, actor.uid, msgCategory, conversationId);
       if (!prefState.blocked && !prefState.suppressPush) {
         collectTargetPushTokens(snap, [rUid]).forEach((t) => tokenSet.add(t));
       }
     }
 
-    conv.lastMessageText = check.text.slice(0, 160);
-    conv.lastMessageAt = nowIso;
-    conv.lastSenderUid = actor.uid;
-    conv.unreadByUid = unreadByUid;
-    conv.updatedAt = nowIso;
-    conversations[convIdx] = conv;
-    await syncDocToFirestoreBestEffort(env, 'conversations', conversationId, conv, actor.idToken);
+    const convPatch = toConversationDoc({
+      ...conv,
+      lastMessageText: check.text.slice(0, 160),
+      lastMessageAt: nowIso,
+      lastSenderUid: actor.uid,
+      lastSenderName: actor.displayName,
+      unreadByUid,
+      version: Number(conv.version || 1) + 1,
+      serverSyncTime: nowIso,
+      updatedAt: nowIso,
+    });
+    const updatedConv = { id: conversationId, ...convPatch };
+
+    if (fsAuth) {
+      await syncMessengerWritesBestEffort(fsAuth, [
+        { collection: 'conversations', docId: conversationId, data: convPatch },
+      ]);
+    }
+
+    if (convIdx >= 0) conversations[convIdx] = updatedConv;
+    else conversations.unshift(updatedConv);
+    messages.push(msgObj);
 
     let workingSnap = {
       ...snap,
       conversations,
-      messengerMessages: messages.slice(-1500),
+      messengerMessages: messages,
     };
     let pushStatus = 'None';
     if (tokenSet.size > 0 && snap.settings?.pushEnabled !== false) {
       const pushRes = await dispatchPushDetailedCf(env, Array.from(tokenSet), {
-        title: conv.type === 'group' ? `${conv.title} — ${actor.displayName}` : actor.displayName,
+        title: isGroupConv ? `${conv.title || 'Group'} — ${actor.displayName}` : actor.displayName,
         bodyText: check.text,
-        url: `/?openMessenger=1&conversationId=${encodeURIComponent(conversationId)}&category=${msgObj.category}`,
-        data: { conversationId, category: msgObj.category, messageId: msgId },
+        url: `/?openMessenger=1&conversationId=${encodeURIComponent(conversationId)}&category=${msgCategory}`,
+        data: { conversationId, category: msgCategory, messageId: msgId },
       });
       pushStatus = pushRes.status;
       if (pushRes.invalidTokens.length > 0) {
@@ -1554,13 +2050,13 @@ export async function handleCentralMessengerCf({
     }
 
     await writeSnap(workingSnap);
-    return jsonResp({ ok: true, message: msgObj, conversation: conv, pushStatus });
+    return jsonResp({ ok: true, message: msgObj, conversation: updatedConv, pushStatus });
   }
 
   // 5. POST /central-messenger/announcement/preview & /central-messenger/announcement (Admin Only)
   if (method === 'POST' && (route === '/central-messenger/announcement/preview' || route === '/central-messenger/announcement')) {
-    if (!isAdmin) {
-      return jsonResp({ error: 'Only School Admin or Super Admin can send Official School Announcements.' }, 403);
+    if (!isAdminOrHead) {
+      return jsonResp({ error: 'Only School Admin, Head Teacher or Super Admin can send Official School Announcements.' }, 403);
     }
 
     const audience = String(body.audience || 'all_students');
@@ -1576,26 +2072,31 @@ export async function handleCentralMessengerCf({
       recipients.push({ uid, role, name, studentId });
     };
 
+    const { byStudent } = resolveVerifiedParentsMap(snap, fsUsers);
+
     if (audience === 'all_students' || audience === 'specific_class' || audience === 'specific_section' || audience === 'selected_students') {
       for (const s of snap.students || []) {
         if (s.status === 'Transferred' || s.status === 'Archived') continue;
-        if (audience === 'specific_class' && String(s.className || '') !== targetClass) continue;
-        if (audience === 'specific_section' && (String(s.className || '') !== targetClass || String(s.section || '') !== targetSection)) continue;
+        if (audience === 'specific_class' && normalizeClassToken(s.className) !== normalizeClassToken(targetClass)) continue;
+        if (audience === 'specific_section' && (normalizeClassToken(s.className) !== normalizeClassToken(targetClass) || normalizeClassToken(s.section) !== normalizeClassToken(targetSection))) continue;
         if (audience === 'selected_students' && !selectedIds.has(String(s.id || ''))) continue;
         addRec(String(s.ownerUid || `cred_student_${s.id}`), 'student', String(s.nameBn || s.nameEn || 'Student'), String(s.id || ''));
       }
     } else if (audience === 'all_parents' || audience === 'selected_parents') {
       for (const s of snap.students || []) {
         if (s.status === 'Transferred' || s.status === 'Archived') continue;
-        if (targetClass && String(s.className || '') !== targetClass) continue;
-        if (targetSection && String(s.section || '') !== targetSection) continue;
-        if (audience === 'selected_parents' && !selectedIds.has(String(s.id || '')) && !selectedIds.has(`parent_${s.id}`)) continue;
-        addRec(String(s.parentUid || `cred_parent_parent_${s.id}`), 'parent', String(s.guardianName || s.nameBn || 'Guardian'), String(s.id || ''));
+        if (targetClass && normalizeClassToken(s.className) !== normalizeClassToken(targetClass)) continue;
+        if (targetSection && normalizeClassToken(s.section) !== normalizeClassToken(targetSection)) continue;
+        const verifiedParents = byStudent.get(String(s.id)) || [];
+        if (audience === 'selected_parents' && !selectedIds.has(String(s.id || '')) && !selectedIds.has(`parent_${s.id}`) && !verifiedParents.some((p) => selectedIds.has(p.uid))) continue;
+        for (const vp of verifiedParents) {
+          addRec(vp.uid, 'parent', String(vp.name || s.guardianName || s.nameBn || 'Guardian'), String(s.id || ''));
+        }
       }
     } else if (audience === 'all_teachers' || audience === 'all_staff') {
       for (const t of snap.teachers || []) {
         const rt = String(t.roleType || 'teacher');
-        if (rt === 'parent' || rt === 'scanner') continue;
+        if (rt === 'parent' || rt === 'scanner' || t.status === 'Inactive') continue;
         if (audience === 'all_teachers' && rt !== 'teacher' && rt !== 'head_teacher') continue;
         addRec(String(t.ownerUid || `cred_${rt}_${t.id}`), rt, String(t.nameBn || t.nameEn || 'Staff'));
       }
@@ -1614,7 +2115,7 @@ export async function handleCentralMessengerCf({
     if (!titleCheck.ok) return jsonResp({ error: `Title: ${titleCheck.error}` }, 400);
     const bodyCheck = validateTextOnlyServer(body.bodyBn || body.bodyEn || '', body, 200);
     if (!bodyCheck.ok) return jsonResp({ error: bodyCheck.error, wordCount: bodyCheck.wordCount }, 400);
-    if (recipients.length === 0) return jsonResp({ error: 'No recipients matched the selected audience.' }, 400);
+    if (recipients.length === 0) return jsonResp({ error: 'No verified recipients matched the selected audience.' }, 400);
 
     // SERVER FORCES REAL SCHOOL NAME AS SENDER (never trusting client)
     const officialSchoolNameBn = String(snap.settings?.nameBn || snap.settings?.nameEn || 'বিদ্যালয় কর্তৃপক্ষ').trim();
@@ -1623,43 +2124,58 @@ export async function handleCentralMessengerCf({
     const annId = safeId(`ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 'ann');
     const sendPush = body.sendPush !== false && snap.settings?.pushEnabled !== false;
     const showPopup = body.showPopup !== false;
+    const enTitleRes = validateTextOnlyServer(body.titleEn || titleCheck.text, null, 30);
+    const enBodyRes = validateTextOnlyServer(body.bodyEn || bodyCheck.text, null, 200);
 
+    const annPayload = toSchoolAnnouncementDoc({
+      schoolNameBn: officialSchoolNameBn,
+      schoolNameEn: officialSchoolNameEn,
+      title: titleCheck.text,
+      titleBn: titleCheck.text,
+      titleEn: enTitleRes.ok ? enTitleRes.text : titleCheck.text,
+      body: bodyCheck.text,
+      bodyBn: bodyCheck.text,
+      bodyEn: enBodyRes.ok ? enBodyRes.text : bodyCheck.text,
+      wordCount: bodyCheck.wordCount,
+      audienceType: audience,
+      targetClass,
+      targetSection,
+      recipientUids: recipients.map((r) => r.uid),
+      recipientCount: recipients.length,
+      sendPush,
+      showPopup,
+      createdByUid: actor.uid,
+      createdByRole: actor.role,
+      serverSyncTime: nowIso,
+      createdAt: nowIso,
+    });
     const annDoc = {
       id: annId,
       senderSchoolNameBn: officialSchoolNameBn,
       senderSchoolNameEn: officialSchoolNameEn,
-      createdByUid: actor.uid,
       audience,
-      targetClass,
-      targetSection,
-      recipientCount: recipients.length,
-      titleBn: titleCheck.text,
-      titleEn: validateTextOnlyServer(body.titleEn || titleCheck.text, null, 30).text || titleCheck.text,
-      bodyBn: bodyCheck.text,
-      bodyEn: (validateTextOnlyServer(body.bodyEn || bodyCheck.text, null, 200).text || bodyCheck.text),
-      wordCount: bodyCheck.wordCount,
-      sendPush,
-      showPopup,
-      createdAt: nowIso,
+      ...annPayload,
     };
 
-    const announcements = [annDoc, ...(snap.schoolAnnouncements || [])].slice(0, 200);
+    const announcements = [annDoc, ...(snap.schoolAnnouncements || [])];
     const userNotifs = [...(snap.userNotifications || [])];
     const tokenSet = new Set();
+    const fsWrites = [{ collection: 'school_announcements', docId: annId, data: annPayload, currentDocument: { exists: false } }];
 
     for (const r of recipients) {
       const unId = safeId(`un_${annId}_${r.uid}`, 'un');
-      const item = {
-        id: unId,
-        announcementId: annId,
+      const unPayload = toUserNotificationDoc({
+        relatedDocId: annId,
         recipientUid: r.uid,
         recipientRole: r.role,
         studentId: r.studentId || '',
         category: 'official_announcement',
+        messageTypeKey: 'official_announcement',
         titleBn: annDoc.titleBn,
         titleEn: annDoc.titleEn,
         bodyBn: annDoc.bodyBn,
         bodyEn: annDoc.bodyEn,
+        senderUid: actor.uid,
         senderName: officialSchoolNameBn,
         senderNameEn: officialSchoolNameEn,
         senderRole: 'school_official',
@@ -1671,9 +2187,9 @@ export async function handleCentralMessengerCf({
         eventTime: nowIso,
         serverSyncTime: nowIso,
         createdAt: nowIso,
-      };
-      userNotifs.unshift(item);
-      await syncDocToFirestoreBestEffort(env, 'user_notifications', unId, item, actor.idToken);
+      });
+      userNotifs.unshift({ id: unId, announcementId: annId, ...unPayload });
+      fsWrites.push({ collection: 'user_notifications', docId: unId, data: unPayload, currentDocument: { exists: false } });
 
       if (sendPush) {
         const prefState = resolveNotificationTargetsMuteAndPush(snap, r.uid, officialSchoolNameBn, 'official_announcement');
@@ -1684,7 +2200,7 @@ export async function handleCentralMessengerCf({
     }
 
     let pushRes = { status: 'None', sentCount: 0, failedCount: 0, invalidTokens: [] };
-    let workingSnap = { ...snap, schoolAnnouncements: announcements, userNotifications: userNotifs.slice(0, 800) };
+    let workingSnap = { ...snap, schoolAnnouncements: announcements, userNotifications: userNotifs };
     if (sendPush && tokenSet.size > 0) {
       pushRes = await dispatchPushDetailedCf(env, Array.from(tokenSet), {
         title: `${officialSchoolNameBn}: ${annDoc.titleBn}`,
@@ -1696,22 +2212,25 @@ export async function handleCentralMessengerCf({
     }
 
     const dlogId = safeId(`dlog_${annId}`, 'dlog');
-    const dlog = {
-      id: dlogId,
-      messageType: 'official_announcement',
+    const dlogPayload = toDeliveryLogDoc({
+      messageTypeKey: 'official_announcement',
       category: 'official_announcement',
       recipientName: `${audience} (${recipients.length} users)`,
-      channel: 'in_app_push',
+      channel: pushRes.status === 'Sent' ? 'web_push' : 'in_app',
       status: pushRes.status === 'Failed' ? 'Failed' : 'Sent',
       bodyPreview: annDoc.bodyBn.slice(0, 200),
       eventTime: nowIso,
       serverSyncTime: nowIso,
+      createdByUid: actor.uid,
       createdAt: nowIso,
-    };
-    const deliveryLogs = [dlog, ...(snap.deliveryLogs || [])].slice(0, 500);
+      updatedAt: nowIso,
+    });
+    const deliveryLogs = [{ id: dlogId, ...dlogPayload }, ...(snap.deliveryLogs || [])];
+    fsWrites.push({ collection: 'message_delivery_logs', docId: dlogId, data: dlogPayload });
 
-    await syncDocToFirestoreBestEffort(env, 'school_announcements', annId, annDoc, actor.idToken);
-    await syncDocToFirestoreBestEffort(env, 'message_delivery_logs', dlogId, dlog, actor.idToken);
+    if (fsAuth) {
+      await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+    }
     await writeSnap({ ...workingSnap, deliveryLogs });
 
     return jsonResp({
@@ -1723,41 +2242,95 @@ export async function handleCentralMessengerCf({
     });
   }
 
-  // 6. POST /central-messenger/read (Mark read or dismiss popup)
+  // 6. POST /central-messenger/read (Mark read or dismiss popup — syncs Firestore user_notifications & conversations)
   if (method === 'POST' && route === '/central-messenger/read') {
     const nowIso = new Date().toISOString();
     const convId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
     const notifIds = Array.isArray(body.notificationIds) ? new Set(body.notificationIds.map((x) => String(x))) : null;
     const dismissPopupOnly = Boolean(body.dismissPopupOnly);
+    const fsWrites = [];
 
     const conversations = [...(snap.conversations || [])];
+    let nextMessengerMessages = Array.isArray(snap.messengerMessages) ? [...snap.messengerMessages] : [];
     if (convId) {
       const idx = conversations.findIndex((c) => c.id === convId);
-      if (idx >= 0) {
-        const c = { ...conversations[idx] };
-        const uMap = { ...(c.unreadByUid || {}) };
+      let convObj = idx >= 0 ? { ...conversations[idx] } : null;
+      if (!convObj && fsAuth) convObj = await fsGetDoc(fsAuth, 'conversations', convId).catch(() => null);
+      if (convObj && canActorAccessConversation(convObj, actor)) {
+        const uMap = { ...(convObj.unreadByUid || {}) };
         for (const alias of actorAliases) uMap[alias] = 0;
-        c.unreadByUid = uMap;
-        c.updatedAt = nowIso;
-        conversations[idx] = c;
-        await syncDocToFirestoreBestEffort(env, 'conversations', convId, c, actor.idToken);
+        const cPatch = toConversationDoc({ ...convObj, unreadByUid: uMap, serverSyncTime: nowIso, updatedAt: nowIso });
+        const updatedConv = { id: convId, ...cPatch };
+        if (idx >= 0) conversations[idx] = updatedConv;
+        else conversations.unshift(updatedConv);
+        fsWrites.push({
+          collection: 'conversations',
+          docId: convId,
+          data: { unreadByUid: uMap, serverSyncTime: nowIso, updatedAt: nowIso },
+          updateMask: ['unreadByUid', 'serverSyncTime', 'updatedAt'],
+        });
+
+        if (!dismissPopupOnly) {
+          const seenRes = await markConversationMessagesSeen({
+            fsAuth,
+            snap,
+            conversationId: convId,
+            actor,
+            nowIso,
+          });
+          if (seenRes.fsWrites.length > 0) {
+            fsWrites.push(...seenRes.fsWrites);
+            nextMessengerMessages = nextMessengerMessages.map((m) => {
+              const patch = seenRes.seenPatches.get(String(m?.id || ''));
+              return patch ? { ...m, ...patch } : m;
+            });
+          }
+        }
       }
     }
 
+    const updatedNotifIds = new Set();
     const userNotifs = (snap.userNotifications || []).map((n) => {
-      const mine = actorAliases.has(String(n.recipientUid || '')) || (n.studentId && actor.linkedStudentIds.includes(String(n.studentId)));
-      if (!mine) return n;
+      if (!canActorAccessNotification(n, actor)) return n;
       if (notifIds && !notifIds.has(String(n.id || ''))) return n;
       if (!convId && !notifIds && body.markAll !== true) return n;
-      const updated = {
-        ...n,
+      updatedNotifIds.add(String(n.id));
+      const patch = {
         popupDismissed: true,
+        serverSyncTime: nowIso,
         ...(dismissPopupOnly ? {} : { read: true, readAt: n.readAt || nowIso }),
       };
-      return updated;
+      fsWrites.push({
+        collection: 'user_notifications',
+        docId: String(n.id),
+        data: patch,
+        updateMask: Object.keys(patch),
+      });
+      return { ...n, ...patch };
     });
 
-    await writeSnap({ ...snap, conversations, userNotifications: userNotifs });
+    // Also update any Firestore-only notification IDs explicitly passed in notificationIds
+    if (fsAuth && notifIds && notifIds.size > 0) {
+      for (const nid of notifIds) {
+        if (updatedNotifIds.has(nid)) continue;
+        const patch = {
+          popupDismissed: true,
+          serverSyncTime: nowIso,
+          ...(dismissPopupOnly ? {} : { read: true, readAt: nowIso }),
+        };
+        fsWrites.push({
+          collection: 'user_notifications',
+          docId: nid,
+          data: patch,
+          updateMask: Object.keys(patch),
+        });
+      }
+    }
+
+    if (fsAuth && fsWrites.length > 0) {
+      await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+    }
+    await writeSnap({ ...snap, conversations, messengerMessages: nextMessengerMessages, userNotifications: userNotifs });
     return jsonResp({ ok: true });
   }
 
@@ -1766,7 +2339,7 @@ export async function handleCentralMessengerCf({
     const targetUid = String(body.targetUid || '').trim();
     const unblock = Boolean(body.unblock);
     if (!targetUid) return jsonResp({ error: 'targetUid required.' }, 400);
-    if (targetUid === 'school_admin_desk' || targetUid === 'head_teacher_desk' || targetUid === 'school_system') {
+    if (targetUid === SCHOOL_ADMIN_DESK || targetUid === HEAD_TEACHER_DESK || targetUid === 'school_system') {
       return jsonResp({ error: 'Official School Admin, Head Teacher & System Alerts cannot be blocked.' }, 400);
     }
 
@@ -1776,24 +2349,23 @@ export async function handleCentralMessengerCf({
 
     if (unblock) {
       blockedUsers = blockedUsers.filter((b) => !(b.blockerUid === actor.uid && b.blockedUid === targetUid));
-      try {
-        const fsAuth = await resolveFirestoreAuth(env, actor.idToken || '');
-        if (fsAuth) await fsDeleteDoc(fsAuth, 'blocked_users', blockId);
-      } catch {
-        // non-fatal
+      if (fsAuth) {
+        await fsDeleteDoc(fsAuth, 'blocked_users', blockId).catch(() => false);
       }
     } else {
-      const rec = {
-        id: blockId,
+      const payload = toBlockedUserDoc({
         blockerUid: actor.uid,
         blockedUid: targetUid,
         blockedName: String(body.targetName || targetUid).slice(0, 120),
-        blockedRole: String(body.targetRole || ''),
-        active: true,
+        blockedRole: String(body.targetRole || 'user'),
+        reason: String(body.reason || ''),
         createdAt: nowIso,
-      };
+      });
+      const rec = { id: blockId, ...payload };
       blockedUsers = [rec, ...blockedUsers.filter((b) => !(b.blockerUid === actor.uid && b.blockedUid === targetUid))];
-      await syncDocToFirestoreBestEffort(env, 'blocked_users', blockId, rec, actor.idToken);
+      if (fsAuth) {
+        await syncMessengerWritesBestEffort(fsAuth, [{ collection: 'blocked_users', docId: blockId, data: payload }]);
+      }
     }
 
     await writeSnap({ ...snap, blockedUsers });
@@ -1805,29 +2377,35 @@ export async function handleCentralMessengerCf({
     const nowIso = new Date().toISOString();
     const prefs = [...(snap.notificationPreferences || [])];
     const existingPref = prefs.find((p) => p.uid === actor.uid || p.id === actor.uid) || {};
-    const prefDoc = {
-      id: actor.uid,
-      uid: actor.uid,
-      soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : (existingPref.soundEnabled ?? true),
-      soundPreset: ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'].includes(String(body.soundPreset))
-        ? String(body.soundPreset)
-        : (existingPref.soundPreset || 'default_chime'),
-      volume: Math.max(0, Math.min(1, Number(body.volume ?? existingPref.volume ?? 0.75))),
-      muteAll: body.muteAll !== undefined ? Boolean(body.muteAll) : Boolean(existingPref.muteAll),
-      mutedCategories: Array.isArray(body.mutedCategories)
-        ? body.mutedCategories.map((c) => String(c)).slice(0, 30)
-        : (Array.isArray(existingPref.mutedCategories) ? existingPref.mutedCategories : []),
-      themeMode: ['auto', 'light', 'dark'].includes(String(body.themeMode)) ? String(body.themeMode) : (existingPref.themeMode || 'auto'),
-      themeColor: ['emerald', 'blue', 'indigo', 'teal', 'rose'].includes(String(body.themeColor)) ? String(body.themeColor) : (existingPref.themeColor || 'emerald'),
-      enterToSend: body.enterToSend !== undefined ? Boolean(body.enterToSend) : (existingPref.enterToSend ?? false),
-      fontSize: ['sm', 'md', 'lg'].includes(String(body.fontSize)) ? String(body.fontSize) : (existingPref.fontSize || 'md'),
-      showPopups: body.showPopups !== undefined ? Boolean(body.showPopups) : (existingPref.showPopups ?? true),
-      updatedAt: nowIso,
-    };
+    const fsPref = toPreferenceDoc(
+      {
+        uid: actor.uid,
+        soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : (existingPref.soundEnabled ?? true),
+        selectedPreset: body.selectedPreset || body.soundPreset || existingPref.selectedPreset || existingPref.soundPreset || 'default_chime',
+        volume: body.volume !== undefined ? normalizePrefVolume(body.volume) : normalizePrefVolume(existingPref.volume),
+        muteAll: body.muteAll !== undefined ? Boolean(body.muteAll) : Boolean(existingPref.muteAll),
+        mutedCategories: Array.isArray(body.mutedCategories)
+          ? body.mutedCategories
+          : (Array.isArray(existingPref.mutedCategories) ? existingPref.mutedCategories : []),
+        themeMode: body.themeMode || existingPref.themeMode || 'auto',
+        themeColor: body.themeColor || existingPref.themeColor || 'emerald',
+        enterToSend: body.enterToSend !== undefined ? Boolean(body.enterToSend) : (existingPref.enterToSend ?? true),
+        fontSize: body.fontSize || existingPref.fontSize || 'md',
+        showPopups: body.showPopups !== undefined ? Boolean(body.showPopups) : (existingPref.showPopups ?? true),
+        updatedAt: nowIso,
+      },
+      actor.uid
+    );
+    const prefDoc = { id: actor.uid, soundPreset: fsPref.selectedPreset, ...fsPref };
+
     const pIdx = prefs.findIndex((p) => p.uid === actor.uid || p.id === actor.uid);
     if (pIdx >= 0) prefs[pIdx] = prefDoc;
     else prefs.unshift(prefDoc);
-    await syncDocToFirestoreBestEffort(env, 'notification_preferences', safeId(actor.uid), prefDoc, actor.idToken);
+    if (fsAuth) {
+      await syncMessengerWritesBestEffort(fsAuth, [
+        { collection: 'notification_preferences', docId: safeId(actor.uid), data: fsPref },
+      ]);
+    }
 
     let muteSettings = [...(snap.messageMuteSettings || [])];
     if (body.muteTarget && typeof body.muteTarget === 'object') {
@@ -1838,28 +2416,25 @@ export async function handleCentralMessengerCf({
         const mId = safeId(`mute_${actor.uid}_${targetType}_${targetId}`, 'mute');
         if (mt.unmute) {
           muteSettings = muteSettings.filter((m) => !(m.ownerUid === actor.uid && m.targetType === targetType && m.targetId === targetId));
-          try {
-            const fsAuth = await resolveFirestoreAuth(env, actor.idToken || '');
-            if (fsAuth) await fsDeleteDoc(fsAuth, 'message_mute_settings', mId);
-          } catch {
-            // non-fatal
-          }
+          if (fsAuth) await fsDeleteDoc(fsAuth, 'message_mute_settings', mId).catch(() => false);
         } else {
           const durationMinutes = Number(mt.durationMinutes || 0);
           const mutedUntil = durationMinutes > 0 ? new Date(Date.now() + durationMinutes * 60_000).toISOString() : '';
-          const mDoc = {
-            id: mId,
+          const mPayload = toMuteSettingDoc({
             ownerUid: actor.uid,
             targetType,
             targetId,
             targetLabel: String(mt.targetLabel || targetId).slice(0, 120),
-            soundEnabled: false,
+            muted: true,
             mutePush: Boolean(mt.mutePush),
             mutedUntil,
             updatedAt: nowIso,
-          };
+          });
+          const mDoc = { id: mId, soundEnabled: false, ...mPayload };
           muteSettings = [mDoc, ...muteSettings.filter((m) => m.id !== mId)];
-          await syncDocToFirestoreBestEffort(env, 'message_mute_settings', mId, mDoc, actor.idToken);
+          if (fsAuth) {
+            await syncMessengerWritesBestEffort(fsAuth, [{ collection: 'message_mute_settings', docId: mId, data: mPayload }]);
+          }
         }
       }
     }
@@ -1870,14 +2445,15 @@ export async function handleCentralMessengerCf({
 
   // 9. POST /central-messenger/retry (Admin Failed Message Retry)
   if (method === 'POST' && route === '/central-messenger/retry') {
-    if (!isAdmin && !actor.perms.has('settings_manage')) {
+    if (!isAdminOrHead && !actor.perms.has('settings_manage')) {
       return jsonResp({ error: 'Admin permission required to retry failed messages.' }, 403);
     }
     const logId = String(body.logId || '').trim();
     const logs = [...(snap.deliveryLogs || [])];
     const idx = logs.findIndex((l) => l.id === logId);
-    if (idx < 0) return jsonResp({ error: 'Delivery log item not found.' }, 404);
-    const log = logs[idx];
+    let log = idx >= 0 ? logs[idx] : null;
+    if (!log && fsAuth) log = await fsGetDoc(fsAuth, 'message_delivery_logs', logId).catch(() => null);
+    if (!log) return jsonResp({ error: 'Delivery log item not found.' }, 404);
 
     const tokens = collectTargetPushTokens(snap, [String(log.recipientUid || '')]);
     let workingSnap = snap;
@@ -1891,15 +2467,28 @@ export async function handleCentralMessengerCf({
       status = res.status === 'Sent' ? 'Sent' : 'Failed';
       if (res.invalidTokens.length > 0) workingSnap = pruneTokensFromSnap(workingSnap, res.invalidTokens);
     }
-    logs[idx] = { ...log, status, retriedAt: new Date().toISOString() };
-    await syncDocToFirestoreBestEffort(env, 'message_delivery_logs', logId, logs[idx], actor.idToken);
+    const nowIso = new Date().toISOString();
+    const updatedPayload = toDeliveryLogDoc({
+      ...log,
+      status,
+      retryCount: Number(log.retryCount || 0) + 1,
+      retriedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const updatedLog = { id: logId, ...updatedPayload };
+    if (idx >= 0) logs[idx] = updatedLog;
+    else logs.unshift(updatedLog);
+
+    if (fsAuth) {
+      await syncMessengerWritesBestEffort(fsAuth, [{ collection: 'message_delivery_logs', docId: logId, data: updatedPayload }]);
+    }
     await writeSnap({ ...workingSnap, deliveryLogs: logs });
-    return jsonResp({ ok: true, log: logs[idx] });
+    return jsonResp({ ok: true, log: updatedLog });
   }
 
   // 10. POST /central-messenger/gate-alert (Duplicate-safe Gate In/Out alert for both online & offline sync)
   if (method === 'POST' && route === '/central-messenger/gate-alert') {
-    if (!isAdmin && !STAFF_ROLES_SET.has(actor.role) && actor.role !== 'scanner') {
+    if (!isAdminOrHead && !STAFF_ROLES_SET.has(actor.role) && actor.role !== 'scanner') {
       return jsonResp({ error: 'Staff or scanner permission required.' }, 403);
     }
     const personId = String(body.personId || body.studentId || '').trim();
@@ -1941,7 +2530,7 @@ export async function handleCentralMessengerCf({
 
   // 11. POST /central-messenger/trigger-alert (Controlled central alerts: Daily Eval, Absence, Homework, Result, Fees, Notice)
   if (method === 'POST' && route === '/central-messenger/trigger-alert') {
-    if (!isAdmin && !STAFF_ROLES_SET.has(actor.role)) {
+    if (!isAdminOrHead && !STAFF_ROLES_SET.has(actor.role)) {
       return jsonResp({ error: 'Staff or Admin permission required.' }, 403);
     }
     const messageType = String(body.messageType || 'system').trim();
@@ -1963,7 +2552,7 @@ export async function handleCentralMessengerCf({
     const eventKey = safeId(body.eventId || `trig_${messageType}_${studentId || 'all'}_${Date.now()}`, 'trig');
 
     const userNotifs = [...(snap.userNotifications || [])];
-    if (userNotifs.some((n) => n.dedupeKey === eventKey)) {
+    if (hasDuplicateNotification(userNotifs, eventKey)) {
       return jsonResp({ ok: true, deduplicated: true });
     }
 
@@ -1977,29 +2566,35 @@ export async function handleCentralMessengerCf({
         recipients.push({ uid: String(student.ownerUid || `cred_student_${student.id}`), role: 'student', studentId: String(student.id) });
       }
       if (targetRoles.includes('parent')) {
-        recipients.push({ uid: String(student.parentUid || `cred_parent_parent_${student.id}`), role: 'parent', studentId: String(student.id) });
+        const { byStudent } = resolveVerifiedParentsMap(snap, fsUsers);
+        const verifiedParents = byStudent.get(String(student.id)) || [];
+        for (const vp of verifiedParents) {
+          recipients.push({ uid: vp.uid, role: 'parent', studentId: String(student.id) });
+        }
       }
     } else if (body.targetUid) {
       recipients.push({ uid: String(body.targetUid), role: String(body.targetRole || 'student'), studentId: '' });
     }
 
     if (typeCfg?.notifyAdminOnTrigger || targetRoles.includes('school_admin')) {
-      recipients.push({ uid: 'school_admin_desk', role: 'school_admin', studentId });
+      recipients.push({ uid: SCHOOL_ADMIN_DESK, role: 'school_admin', studentId });
     }
 
     const tokenSet = new Set();
     const wantPush = (typeCfg ? typeCfg.pushEnabled !== false : true) && snap.settings?.pushEnabled !== false && body.pushEnabled !== false;
     const showPopup = Boolean(typeCfg?.showPopup || body.showPopup);
+    const fsWrites = [];
 
     for (const r of recipients) {
+      if (hasDuplicateNotification(userNotifs, eventKey, r.uid)) continue;
       const unId = safeId(`un_${eventKey}_${r.uid}`, 'un');
-      const item = {
-        id: unId,
+      const itemPayload = toUserNotificationDoc({
         dedupeKey: `${eventKey}_${r.uid}`,
         recipientUid: r.uid,
         recipientRole: r.role,
         studentId: r.studentId || '',
         category,
+        messageTypeKey: messageType,
         titleBn,
         titleEn,
         bodyBn: msgCheck.text,
@@ -2014,9 +2609,9 @@ export async function handleCentralMessengerCf({
         eventTime: typeof body.eventTime === 'string' && body.eventTime ? body.eventTime : nowIso,
         serverSyncTime: nowIso,
         createdAt: nowIso,
-      };
-      userNotifs.unshift(item);
-      await syncDocToFirestoreBestEffort(env, 'user_notifications', unId, item, actor.idToken);
+      });
+      userNotifs.unshift({ id: unId, ...itemPayload });
+      fsWrites.push({ collection: 'user_notifications', docId: unId, data: itemPayload, currentDocument: { exists: false } });
       if (wantPush) {
         const prefState = resolveNotificationTargetsMuteAndPush(snap, r.uid, 'school_system', category);
         if (!prefState.suppressPush) {
@@ -2026,7 +2621,7 @@ export async function handleCentralMessengerCf({
     }
 
     let pushStatus = 'None';
-    let workingSnap = { ...snap, userNotifications: userNotifs.slice(0, 800) };
+    let workingSnap = { ...snap, userNotifications: userNotifs };
     if (wantPush && tokenSet.size > 0) {
       const pRes = await dispatchPushDetailedCf(env, Array.from(tokenSet), {
         title: titleBn,
@@ -2039,21 +2634,26 @@ export async function handleCentralMessengerCf({
     }
 
     const dlogId = safeId(`dlog_${eventKey}`, 'dlog');
-    const dlog = {
-      id: dlogId,
-      messageType,
+    const dlogPayload = toDeliveryLogDoc({
+      messageTypeKey: messageType,
       category,
       recipientUid: recipients[0]?.uid || '',
       recipientName: String(student?.nameBn || student?.nameEn || body.recipientName || messageType),
-      channel: 'in_app_push',
+      channel: pushStatus === 'Sent' ? 'web_push' : 'in_app',
       status: pushStatus === 'Failed' ? 'Failed' : 'Sent',
       bodyPreview: msgCheck.text.slice(0, 200),
+      dedupeKey: eventKey,
       eventTime: nowIso,
       serverSyncTime: nowIso,
+      createdByUid: actor.uid,
       createdAt: nowIso,
-    };
-    const deliveryLogs = [dlog, ...(snap.deliveryLogs || [])].slice(0, 500);
-    await syncDocToFirestoreBestEffort(env, 'message_delivery_logs', dlogId, dlog, actor.idToken);
+      updatedAt: nowIso,
+    });
+    const deliveryLogs = [{ id: dlogId, ...dlogPayload }, ...(snap.deliveryLogs || [])];
+    fsWrites.push({ collection: 'message_delivery_logs', docId: dlogId, data: dlogPayload });
+    if (fsAuth && fsWrites.length > 0) {
+      await syncMessengerWritesBestEffort(fsAuth, fsWrites);
+    }
     await writeSnap({ ...workingSnap, deliveryLogs });
 
     return jsonResp({ ok: true, recipientsCount: recipients.length, pushStatus });
