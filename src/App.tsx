@@ -31,7 +31,12 @@ import {
   registerPushForActiveUser,
   unregisterPushTokenOnLogout,
 } from './lib/notifications';
-import { playMessengerSound, shouldPlaySoundForEvent, unlockMessengerAudio } from './lib/messengerSound';
+import {
+  normalizeVolumePercent,
+  playMessengerSound,
+  shouldPlaySoundForEvent,
+  unlockMessengerAudio,
+} from './lib/messengerSound';
 import {
   auth,
   db,
@@ -63,10 +68,13 @@ import {
   listPendingOperations,
   listPendingUploads,
   loadMessengerCache,
+  readMessengerSyncCursor,
   removePendingMessengerMessage,
   saveMessengerCache,
   updateOperationStatus,
+  updatePendingMessengerMessageStatus,
   updateUploadStatus,
+  writeMessengerSyncCursor,
   type OfflineEntityType,
   type PendingOperation,
   type PendingUploadItem,
@@ -112,6 +120,7 @@ import {
   type Language,
   type LibraryBook,
   type MessengerCategory,
+  type MessengerDeltaSyncResponse,
   type MessengerLogItem,
   type MessengerSettingsDoc,
   type Notice,
@@ -287,6 +296,8 @@ function SchoolAppContent() {
   const [messengerInitialConversationId, setMessengerInitialConversationId] = useState('');
   const seenNotificationIdsRef = useRef<Set<string> | null>(null);
   const messengerSignatureRef = useRef<string>('');
+  const messengerSyncCursorRef = useRef<string>('');
+  const messengerBootstrapLoadedRef = useRef<boolean>(false);
   const lastAuthUidRef = useRef<string | null>(null);
   const messengerChannelRef = useRef<BroadcastChannel | null>(null);
 
@@ -480,119 +491,324 @@ function SchoolAppContent() {
   const getCentralAuthHeadersRef = useRef(getCentralAuthHeaders);
   getCentralAuthHeadersRef.current = getCentralAuthHeaders;
 
-  const fetchCentralBootstrap = useCallback(async (silent = false) => {
+  const triggerSoundForNewNotifications = useCallback(
+    (
+      incoming: CentralMessengerBootstrapResponse['userNotifications'],
+      pref: CentralMessengerBootstrapResponse['notificationPreference'] | undefined,
+      mutes: CentralMessengerBootstrapResponse['muteSettings'] | undefined
+    ) => {
+      if (!incoming) return;
+      if (seenNotificationIdsRef.current === null) {
+        seenNotificationIdsRef.current = new Set(incoming.map((n) => n.id));
+        return;
+      }
+      const newlyArrived = incoming.filter(
+        (n) => !n.read && !seenNotificationIdsRef.current!.has(n.id)
+      );
+      incoming.forEach((n) => seenNotificationIdsRef.current!.add(n.id));
+      if (newlyArrived.length > 0) {
+        const newest = newlyArrived[0];
+        if (
+          shouldPlaySoundForEvent({
+            prefs: pref,
+            muteSettings: mutes,
+            category: newest.category as MessengerCategory,
+            conversationId: newest.conversationId,
+            senderUid: undefined,
+          })
+        ) {
+          const preset = pref?.soundPreset || pref?.selectedPreset || 'default_chime';
+          const vol = normalizeVolumePercent(pref?.volume, 75);
+          void playMessengerSound(preset, vol);
+        }
+      }
+    },
+    []
+  );
+
+  const fetchCentralBootstrap = useCallback(
+    async (silent = false) => {
+      const currentActiveUser = activeUserRef.current;
+      if (!currentActiveUser) {
+        messengerSignatureRef.current = '';
+        messengerSyncCursorRef.current = '';
+        messengerBootstrapLoadedRef.current = false;
+        setMessengerBootstrap(null);
+        return;
+      }
+      if (!navigator.onLine) {
+        const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
+        if (cached) {
+          messengerBootstrapLoadedRef.current = true;
+          setMessengerBootstrap(cached);
+        }
+        return;
+      }
+      const headers = await getCentralAuthHeadersRef.current();
+      if (!headers.Authorization) return;
+      if (!silent) setMessengerLoading(true);
+      try {
+        const resp = await fetch('/api/central-messenger/bootstrap', { headers });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as CentralMessengerBootstrapResponse;
+        if (!data.ok) return;
+
+        messengerBootstrapLoadedRef.current = true;
+        if (data.syncedAt) {
+          messengerSyncCursorRef.current = data.syncedAt;
+          writeMessengerSyncCursor(currentActiveUser.uid, data.syncedAt);
+        }
+
+        const convs = data.conversations || [];
+        const msgs = data.messages || [];
+        const notifs = data.userNotifications || [];
+        const bcasts = data.classBroadcasts || [];
+        const blocked = data.blockedUsers || [];
+        const mutes = data.muteSettings || [];
+        const dir = data.directory || [];
+        const pref = data.notificationPreference;
+        const latestMsgId = msgs.length > 0 ? msgs[msgs.length - 1]?.id || '' : '';
+        const latestConvAt = convs.reduce(
+          (acc, c) => (c.lastMessageAt && c.lastMessageAt > acc ? c.lastMessageAt : acc),
+          ''
+        );
+        const unreadNotifCount = notifs.filter((n) => !n.read).length;
+        const unreadConvTotal = convs.reduce(
+          (sum, c) => sum + Number(c.unreadByUid?.[currentActiveUser.uid] || 0),
+          0
+        );
+        const sig = [
+          data.unreadCount || 0,
+          convs.length,
+          latestConvAt,
+          unreadConvTotal,
+          msgs.length,
+          latestMsgId,
+          notifs.length,
+          unreadNotifCount,
+          bcasts.length,
+          blocked.filter((b) => b.active !== false).length,
+          mutes.length,
+          dir.length,
+          pref?.updatedAt || '',
+          pref?.soundEnabled !== false ? '1' : '0',
+          pref?.soundPreset || pref?.selectedPreset || '',
+          pref?.volume ?? '',
+          pref?.muteAll ? '1' : '0',
+          (pref?.mutedCategories || []).join(','),
+          pref?.themeMode || '',
+          pref?.themeColor || '',
+          pref?.enterToSend ? '1' : '0',
+          pref?.fontSize || '',
+          pref?.showPopups !== false ? '1' : '0',
+        ].join('|');
+
+        if (sig !== messengerSignatureRef.current) {
+          messengerSignatureRef.current = sig;
+          setMessengerBootstrap(data);
+          void saveMessengerCache(currentActiveUser.uid, data);
+        }
+
+        triggerSoundForNewNotifications(notifs, data.notificationPreference, data.muteSettings);
+      } catch {
+        if (!silent) {
+          const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
+          if (cached) setMessengerBootstrap(cached);
+        }
+      } finally {
+        if (!silent) setMessengerLoading(false);
+      }
+    },
+    [triggerSoundForNewNotifications]
+  );
+
+  const fetchCentralDeltaSync = useCallback(async () => {
     const currentActiveUser = activeUserRef.current;
-    if (!currentActiveUser) {
-      messengerSignatureRef.current = '';
-      setMessengerBootstrap(null);
-      return;
-    }
-    if (!navigator.onLine) {
-      const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
-      if (cached) setMessengerBootstrap(cached);
+    if (!currentActiveUser || !navigator.onLine) return;
+    if (!messengerBootstrapLoadedRef.current) {
+      await fetchCentralBootstrap(true);
       return;
     }
     const headers = await getCentralAuthHeadersRef.current();
     if (!headers.Authorization) return;
-    if (!silent) setMessengerLoading(true);
+    const since =
+      messengerSyncCursorRef.current || readMessengerSyncCursor(currentActiveUser.uid) || '';
+    if (!since) {
+      await fetchCentralBootstrap(true);
+      return;
+    }
     try {
-      const resp = await fetch('/api/central-messenger/bootstrap', { headers });
+      const resp = await fetch(
+        `/api/central-messenger/sync?since=${encodeURIComponent(since)}`,
+        { headers }
+      );
       if (!resp.ok) return;
-      const data = (await resp.json()) as CentralMessengerBootstrapResponse;
-      if (!data.ok) return;
+      const delta = (await resp.json()) as MessengerDeltaSyncResponse;
+      if (!delta?.ok) return;
 
-      const convs = data.conversations || [];
-      const msgs = data.messages || [];
-      const notifs = data.userNotifications || [];
-      const bcasts = data.classBroadcasts || [];
-      const blocked = data.blockedUsers || [];
-      const mutes = data.muteSettings || [];
-      const dir = data.directory || [];
-      const pref = data.notificationPreference;
-      const latestMsgId = msgs.length > 0 ? msgs[msgs.length - 1]?.id || '' : '';
-      const latestConvAt = convs.reduce(
-        (acc, c) => (c.lastMessageAt && c.lastMessageAt > acc ? c.lastMessageAt : acc),
-        ''
-      );
-      const unreadNotifCount = notifs.filter((n) => !n.read).length;
-      const unreadConvTotal = convs.reduce(
-        (sum, c) => sum + Number(c.unreadByUid?.[currentActiveUser.uid] || 0),
-        0
-      );
-      const sig = [
-        data.unreadCount || 0,
-        convs.length,
-        latestConvAt,
-        unreadConvTotal,
-        msgs.length,
-        latestMsgId,
-        notifs.length,
-        unreadNotifCount,
-        bcasts.length,
-        blocked.filter((b) => b.active !== false).length,
-        mutes.length,
-        dir.length,
-        pref?.updatedAt || '',
-        pref?.soundEnabled !== false ? '1' : '0',
-        pref?.soundPreset || pref?.selectedPreset || '',
-        pref?.volume ?? '',
-        pref?.muteAll ? '1' : '0',
-        (pref?.mutedCategories || []).join(','),
-        pref?.themeMode || '',
-        pref?.themeColor || '',
-        pref?.enterToSend ? '1' : '0',
-        pref?.fontSize || '',
-        pref?.showPopups !== false ? '1' : '0',
-      ].join('|');
-
-      if (sig !== messengerSignatureRef.current) {
-        messengerSignatureRef.current = sig;
-        setMessengerBootstrap(data);
-        void saveMessengerCache(currentActiveUser.uid, data);
+      if (delta.syncTimestamp) {
+        messengerSyncCursorRef.current = delta.syncTimestamp;
+        writeMessengerSyncCursor(currentActiveUser.uid, delta.syncTimestamp);
       }
 
-      const incoming = notifs;
-      if (seenNotificationIdsRef.current === null) {
-        seenNotificationIdsRef.current = new Set(incoming.map((n) => n.id));
-      } else {
-        const newlyArrived = incoming.filter(
-          (n) => !n.read && !seenNotificationIdsRef.current!.has(n.id)
+      const hasChanges =
+        (delta.conversations?.length || 0) > 0 ||
+        (delta.messages?.length || 0) > 0 ||
+        (delta.groupMembers?.length || 0) > 0 ||
+        (delta.notifications?.length || 0) > 0 ||
+        Boolean(delta.blockedUsers) ||
+        Boolean(delta.preferences);
+
+      if (!hasChanges) return;
+
+      let latestPref: CentralMessengerBootstrapResponse['notificationPreference'] | undefined;
+      let latestMutes: CentralMessengerBootstrapResponse['muteSettings'] | undefined;
+      let hasNewIncomingChatMessage = false;
+
+      const actorAliases = [currentActiveUser.uid];
+      if (currentActiveUser.role === 'school_admin' || currentActiveUser.role === 'super_admin') {
+        actorAliases.push('school_admin_desk');
+      } else if (currentActiveUser.role === 'head_teacher') {
+        actorAliases.push('head_teacher_desk');
+      }
+      const aliasSet = new Set(actorAliases);
+
+      setMessengerBootstrap((prev) => {
+        if (!prev) return prev;
+        const convMap = new Map(prev.conversations.map((c) => [c.id, c]));
+        for (const c of delta.conversations || []) {
+          convMap.set(c.id, c);
+        }
+        const mergedConvs = Array.from(convMap.values()).sort((a, b) =>
+          String(b.updatedAt || b.lastMessageAt || '').localeCompare(
+            String(a.updatedAt || a.lastMessageAt || '')
+          )
         );
-        incoming.forEach((n) => seenNotificationIdsRef.current!.add(n.id));
-        if (newlyArrived.length > 0) {
-          const newest = newlyArrived[0];
-          if (
-            shouldPlaySoundForEvent({
-              prefs: data.notificationPreference,
-              muteSettings: data.muteSettings,
-              category: newest.category as MessengerCategory,
-              conversationId: newest.conversationId,
-              senderUid: undefined,
-            })
-          ) {
-            const preset =
-              data.notificationPreference?.soundPreset ||
-              data.notificationPreference?.selectedPreset ||
-              'default_chime';
-            const vol = Math.round((data.notificationPreference?.volume ?? 0.75) * 100);
-            void playMessengerSound(preset, vol);
+
+        const prevMsgIds = new Set(prev.messages.map((m) => m.id));
+        const msgMap = new Map(prev.messages.map((m) => [m.id, m]));
+        for (const m of delta.messages || []) {
+          if (!prevMsgIds.has(m.id) && !aliasSet.has(m.senderUid) && !m.read) {
+            hasNewIncomingChatMessage = true;
           }
+          msgMap.set(m.id, m);
+        }
+        const mergedMsgs = Array.from(msgMap.values()).sort((a, b) =>
+          String(a.eventTime || a.createdAt || '').localeCompare(
+            String(b.eventTime || b.createdAt || '')
+          )
+        );
+
+        const nextGroupMembers = (() => {
+          if (!delta.groupMembers) return prev.groupMembers;
+          const touchedGroupIds = new Set(
+            (delta.conversations || [])
+              .filter((c) => c.type === 'group')
+              .map((c) => c.id)
+          );
+          const kept = (prev.groupMembers || []).filter(
+            (gm) => !touchedGroupIds.has(String(gm.conversationId || gm.groupId || ''))
+          );
+          const gmMap = new Map(kept.map((gm) => [gm.id, gm]));
+          for (const gm of delta.groupMembers) gmMap.set(gm.id, gm);
+          return Array.from(gmMap.values());
+        })();
+
+        const notifMap = new Map(prev.userNotifications.map((n) => [n.id, n]));
+        for (const n of delta.notifications || []) {
+          notifMap.set(n.id, n);
+        }
+        const mergedNotifs = Array.from(notifMap.values()).sort((a, b) =>
+          String(b.serverSyncTime || b.createdAt || '').localeCompare(
+            String(a.serverSyncTime || a.createdAt || '')
+          )
+        );
+
+        const nextPref = delta.preferences || prev.notificationPreference;
+        const nextBlocked = delta.blockedUsers ?? prev.blockedUsers;
+
+        const catUnread: Record<string, number> = {};
+        let totalUnread = 0;
+        for (const c of mergedConvs) {
+          const uMap = c.unreadByUid || {};
+          const cUnread = actorAliases.reduce((s, a) => s + Number(uMap[a] || 0), 0);
+          if (cUnread > 0) {
+            const cat =
+              c.type === 'group'
+                ? 'group'
+                : c.type === 'class_broadcast'
+                  ? 'class_broadcast'
+                  : 'personal';
+            catUnread[cat] = (catUnread[cat] || 0) + cUnread;
+            totalUnread += cUnread;
+          }
+        }
+        for (const n of mergedNotifs) {
+          if (!n.read) {
+            const cat = n.category || 'system';
+            catUnread[cat] = (catUnread[cat] || 0) + 1;
+            totalUnread += 1;
+          }
+        }
+
+        latestPref = nextPref;
+        latestMutes = prev.muteSettings;
+
+        const next: CentralMessengerBootstrapResponse = {
+          ...prev,
+          conversations: mergedConvs,
+          messages: mergedMsgs,
+          groupMembers: nextGroupMembers,
+          userNotifications: mergedNotifs,
+          blockedUsers: nextBlocked,
+          notificationPreference: nextPref,
+          unreadCount: totalUnread,
+          categoryUnreadCounts: catUnread,
+          syncedAt: delta.syncTimestamp || prev.syncedAt,
+        };
+        void saveMessengerCache(currentActiveUser.uid, next);
+        return next;
+      });
+
+      if ((delta.notifications?.length || 0) > 0) {
+        triggerSoundForNewNotifications(delta.notifications, latestPref, latestMutes);
+      } else if (hasNewIncomingChatMessage && delta.messages && delta.messages.length > 0) {
+        const latestMsg = delta.messages[delta.messages.length - 1];
+        if (
+          shouldPlaySoundForEvent({
+            prefs: latestPref,
+            muteSettings: latestMutes,
+            category: (latestMsg.conversationType === 'group' ? 'group' : 'personal') as MessengerCategory,
+            conversationId: latestMsg.conversationId,
+            senderUid: latestMsg.senderUid,
+          })
+        ) {
+          const preset = latestPref?.soundPreset || latestPref?.selectedPreset || 'default_chime';
+          const vol = normalizeVolumePercent(latestPref?.volume, 75);
+          void playMessengerSound(preset, vol);
         }
       }
     } catch {
-      if (!silent) {
-        const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
-        if (cached) setMessengerBootstrap(cached);
-      }
-    } finally {
-      if (!silent) setMessengerLoading(false);
+      // ignore transient delta sync failure; next poll or online event recovers
     }
-  }, []);
+  }, [fetchCentralBootstrap, triggerSoundForNewNotifications]);
+
+  const refreshMessenger = useCallback(
+    async (silent = false, full = false) => {
+      if (full || !silent || !messengerBootstrapLoadedRef.current) {
+        await fetchCentralBootstrap(silent);
+      } else {
+        await fetchCentralDeltaSync();
+      }
+    },
+    [fetchCentralBootstrap, fetchCentralDeltaSync]
+  );
 
   const flushOfflineMessengerQueue = useCallback(async () => {
     const currentActiveUser = activeUserRef.current;
     if (!navigator.onLine || !currentActiveUser) return;
-    const pendingMsgs = await listPendingMessengerMessages();
+    const allQueued = await listPendingMessengerMessages();
+    const pendingMsgs = allQueued.filter((m) => m.status === 'Pending' || m.status === 'Syncing');
     if (pendingMsgs.length === 0) return;
     const headers = await getCentralAuthHeadersRef.current();
     if (!headers.Authorization) return;
@@ -613,20 +829,33 @@ function SchoolAppContent() {
             includeParents: p.includeParents,
           }),
         });
-        if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+        if (resp.ok) {
           await removePendingMessengerMessage(item.clientMessageId);
+        } else {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          await updatePendingMessengerMessageStatus(
+            item.clientMessageId,
+            'Failed',
+            errJson.error || `Error ${resp.status}`
+          );
         }
       } catch {
-        // retry on next online event
+        await updatePendingMessengerMessageStatus(
+          item.clientMessageId,
+          'Failed',
+          'Network error — tap Retry'
+        );
       }
     }
-    await fetchCentralBootstrap(true);
-  }, [fetchCentralBootstrap]);
+    await refreshMessenger(true, false);
+  }, [refreshMessenger]);
 
-  // Bootstrap Central Messenger, silent background sync & listen for Service Worker deep-links
+  // Bootstrap Central Messenger, silent background delta sync & listen for Service Worker deep-links
   useEffect(() => {
     seenNotificationIdsRef.current = null;
     messengerSignatureRef.current = '';
+    messengerSyncCursorRef.current = '';
+    messengerBootstrapLoadedRef.current = false;
     if (!activeUser?.uid) {
       setMessengerBootstrap(null);
       return;
@@ -634,18 +863,18 @@ function SchoolAppContent() {
     void fetchCentralBootstrap(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void fetchCentralBootstrap(true);
+        void refreshMessenger(true, false);
       }
     }, 8_000);
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void fetchCentralBootstrap(true);
+        void refreshMessenger(true, false);
       }
     };
     const onNetworkOnline = () => {
       void flushOfflineMessengerQueue();
-      void fetchCentralBootstrap(true);
+      void refreshMessenger(true, false);
     };
 
     let bc: BroadcastChannel | null = null;
@@ -655,7 +884,7 @@ function SchoolAppContent() {
         messengerChannelRef.current = bc;
         bc.onmessage = (ev) => {
           if (ev.data?.type === 'MESSENGER_UPDATED') {
-            void fetchCentralBootstrap(true);
+            void refreshMessenger(true, false);
           }
         };
       }
@@ -679,7 +908,7 @@ function SchoolAppContent() {
         }
       }
     };
-  }, [activeUser?.uid, fetchCentralBootstrap, flushOfflineMessengerQueue]);
+  }, [activeUser?.uid, fetchCentralBootstrap, refreshMessenger, flushOfflineMessengerQueue]);
 
   useEffect(() => {
     const applyDeepLink = (params: {
@@ -2803,6 +3032,15 @@ function SchoolAppContent() {
   const messengerUnreadCount = messengerBootstrap?.unreadCount || 0;
 
   const handleDismissAnnouncementPopup = async (notifId: string) => {
+    setMessengerBootstrap((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        userNotifications: prev.userNotifications.map((n) =>
+          n.id === notifId ? { ...n, popupDismissed: true } : n
+        ),
+      };
+    });
     try {
       const headers = await getCentralAuthHeaders();
       if (!headers.Authorization) return;
@@ -2811,7 +3049,7 @@ function SchoolAppContent() {
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ notificationIds: [notifId], dismissPopupOnly: true }),
       });
-      await fetchCentralBootstrap(true);
+      await fetchCentralDeltaSync();
     } catch {
       // ignore
     }
@@ -2822,6 +3060,13 @@ function SchoolAppContent() {
     category: string;
     conversationId?: string;
   }) => {
+    setMessengerBootstrap((prev) => {
+      if (!prev) return prev;
+      const nextNotifs = prev.userNotifications.map((n) =>
+        n.id === notif.id ? { ...n, popupDismissed: true, read: true } : n
+      );
+      return { ...prev, userNotifications: nextNotifs };
+    });
     try {
       const headers = await getCentralAuthHeaders();
       if (headers.Authorization) {
@@ -2829,7 +3074,7 @@ function SchoolAppContent() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({ notificationIds: [notif.id] }),
-        }).then(() => fetchCentralBootstrap(true));
+        }).then(() => fetchCentralDeltaSync());
       }
     } catch {
       // ignore
@@ -2900,7 +3145,17 @@ function SchoolAppContent() {
               onTogglePortalDarkMode={() => setDarkMode((d) => !d)}
               initialCategory={messengerInitialCategory}
               initialConversationId={messengerInitialConversationId}
-              onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
+              onRefresh={(silent, full) => refreshMessenger(Boolean(silent), Boolean(full))}
+              onPatchBootstrap={(updater) => {
+                setMessengerBootstrap((prev) => {
+                  if (!prev) return prev;
+                  const next = updater(prev);
+                  if (activeUserRef.current?.uid) {
+                    void saveMessengerCache(activeUserRef.current.uid, next);
+                  }
+                  return next;
+                });
+              }}
               getAuthHeaders={getCentralAuthHeaders}
             />
           </>
@@ -3325,7 +3580,17 @@ function SchoolAppContent() {
       onTogglePortalDarkMode={() => setDarkMode((d) => !d)}
       initialCategory={messengerInitialCategory}
       initialConversationId={messengerInitialConversationId}
-      onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
+      onRefresh={(silent, full) => refreshMessenger(Boolean(silent), Boolean(full))}
+      onPatchBootstrap={(updater) => {
+        setMessengerBootstrap((prev) => {
+          if (!prev) return prev;
+          const next = updater(prev);
+          if (activeUserRef.current?.uid) {
+            void saveMessengerCache(activeUserRef.current.uid, next);
+          }
+          return next;
+        });
+      }}
       getAuthHeaders={getCentralAuthHeaders}
     />
     </>

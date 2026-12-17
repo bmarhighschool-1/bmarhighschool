@@ -6,6 +6,7 @@ import {
   Building2,
   Check,
   CheckCheck,
+  ChevronUp,
   Clock,
   GraduationCap,
   Info,
@@ -16,12 +17,14 @@ import {
   MoreVertical,
   Palette,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Shield,
   ShieldAlert,
   Sliders,
   Sun,
+  Trash2,
   UserCheck,
   Users,
   Volume2,
@@ -29,15 +32,19 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canCreateGroupChat,
   canInitiatePersonalChat,
   canSendClassBroadcast,
   countUnicodeWords,
   hasClipboardOrDragFiles,
+  isAutomaticInboxCategory,
   MAX_MESSENGER_WORDS,
   MESSENGER_CATEGORY_LIST,
+  normalizeClassToken,
   validateTextOnlyMessage,
 } from '../lib/messagePolicy';
 import {
+  normalizeVolumePercent,
   playMessengerSound,
   SOUND_PRESET_OPTIONS,
   unlockMessengerAudio,
@@ -46,6 +53,8 @@ import {
   enqueuePendingMessengerMessage,
   listPendingMessengerMessages,
   removePendingMessengerMessage,
+  resetPendingMessengerMessageForRetry,
+  updatePendingMessengerMessageStatus,
   type PendingMessengerMessage,
 } from '../lib/offlineSync';
 import type {
@@ -57,6 +66,8 @@ import type {
   MessengerConversation,
   MessengerDirectoryUser,
   MessengerMessageItem,
+  MessengerMessagesPageResponse,
+  MessengerNotificationsPageResponse,
   MessengerSoundPreset,
   MessengerThemeColor,
   MessengerThemeMode,
@@ -81,18 +92,23 @@ interface CentralMessengerProps {
   onTogglePortalDarkMode?: () => void;
   initialCategory?: MessengerCategory;
   initialConversationId?: string;
-  onRefresh: (silent?: boolean) => Promise<void>;
+  onRefresh: (silent?: boolean, full?: boolean) => Promise<void>;
+  onPatchBootstrap?: (
+    updater: (prev: CentralMessengerBootstrapResponse) => CentralMessengerBootstrapResponse
+  ) => void;
   getAuthHeaders: () => Promise<Record<string, string>>;
 }
 
 type MessengerRoleTab =
+  | 'inbox'
+  | 'personal_msg'
+  | 'group_msg'
   | 'student_msg'
   | 'teacher_msg'
   | 'guardian_msg'
   | 'head_teacher'
   | 'school_admin'
-  | 'class_msg'
-  | 'inbox';
+  | 'class_msg';
 
 type MessengerSettingsPanel = 'chat' | 'sound' | 'block' | 'appearance';
 
@@ -223,34 +239,55 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   initialCategory = 'all',
   initialConversationId = '',
   onRefresh,
+  onPatchBootstrap,
   getAuthHeaders,
 }) => {
-  const isAdminUser = ['super_admin', 'school_admin', 'head_teacher'].includes(user.role);
+  const isSuperAdmin = user.role === 'super_admin';
+  const isSchoolAdminRole = user.role === 'school_admin' || isSuperAdmin;
+  const isHeadTeacherRole = user.role === 'head_teacher';
+  const isAdminUser = isSchoolAdminRole || isHeadTeacherRole;
   const isStudentUser = user.role === 'student';
   const isParentUser = user.role === 'parent';
   const isTeacherUser = user.role === 'teacher';
 
-  const defaultRoleTab = useCallback((): MessengerRoleTab => {
-    if (isParentUser) return 'head_teacher';
-    if (isStudentUser || isTeacherUser || isAdminUser) return 'student_msg';
-    return 'teacher_msg';
-  }, [isParentUser, isStudentUser, isTeacherUser, isAdminUser]);
+  const myDeskAliases = useMemo(() => {
+    const set = new Set<string>([user.uid]);
+    if (isSchoolAdminRole) set.add('school_admin_desk');
+    if (isHeadTeacherRole) set.add('head_teacher_desk');
+    return set;
+  }, [user.uid, isSchoolAdminRole, isHeadTeacherRole]);
+
+  const defaultRoleTab = useCallback((): MessengerRoleTab => 'inbox', []);
 
   const [activeTab, setActiveTab] = useState<MessengerRoleTab>(defaultRoleTab);
   const [settingsPanel, setSettingsPanel] = useState<MessengerSettingsPanel | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const [selectedCategory, setSelectedCategory] = useState<MessengerCategory>(initialCategory);
+  const [inboxFolder, setInboxFolder] = useState<'all' | 'unread'>('all');
   const [selectedConvId, setSelectedConvId] = useState<string>(initialConversationId);
-  const [inlineInboxConvId, setInlineInboxConvId] = useState<string>('');
+  const [inlineListConvId, setInlineListConvId] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState('');
   const [blockSearchTerm, setBlockSearchTerm] = useState('');
   const [composerText, setComposerText] = useState('');
   const [composerError, setComposerError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [openingTarget, setOpeningTarget] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
+  const [retryingOfflineId, setRetryingOfflineId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [pendingOfflineMsgs, setPendingOfflineMsgs] = useState<PendingMessengerMessage[]>([]);
+
+  // Active Group Creation & Member Management State
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupTitle, setNewGroupTitle] = useState('');
+  const [newGroupMemberSearch, setNewGroupMemberSearch] = useState('');
+  const [selectedNewGroupMemberUids, setSelectedNewGroupMemberUids] = useState<string[]>([]);
+  const [submittingGroup, setSubmittingGroup] = useState(false);
+  const [showGroupMembersDrawer, setShowGroupMembersDrawer] = useState(false);
+  const [addMemberUid, setAddMemberUid] = useState('');
+  const [updatingMemberUid, setUpdatingMemberUid] = useState<string | null>(null);
+  const [expandedSeenMsgId, setExpandedSeenMsgId] = useState<string | null>(null);
 
   // Cascading target selectors
   const [selectedStudentClass, setSelectedStudentClass] = useState('');
@@ -275,6 +312,12 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   } | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const threadScrollRef = useRef<HTMLDivElement | null>(null);
+  const wasNearBottomRef = useRef<boolean>(true);
+  const forceScrollToBottomRef = useRef<boolean>(true);
+  const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const prevConvIdForScrollRef = useRef<string>('');
+  const lastAutoSeenKeyRef = useRef<string>('');
   const prevOpenRef = useRef<boolean>(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const openingTargetKeyRef = useRef<string>('');
@@ -307,12 +350,10 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     serverPrefs?.soundPreset ||
     serverPrefs?.selectedPreset ||
     'default_chime';
-  const soundVolume =
-    typeof prefOverride.volume === 'number'
-      ? prefOverride.volume
-      : typeof serverPrefs?.volume === 'number'
-        ? serverPrefs.volume
-        : 0.75;
+  const soundVolumePct = normalizeVolumePercent(
+    typeof prefOverride.volume === 'number' ? prefOverride.volume : serverPrefs?.volume,
+    75
+  );
   const muteAll =
     prefOverride.muteAll !== undefined ? prefOverride.muteAll : Boolean(serverPrefs?.muteAll);
   const mutedCategories = useMemo(
@@ -380,26 +421,37 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       setMenuOpen(false);
       setComposerError(null);
       setStatusNotice(null);
-      setSelectedCategory(initialCategory || 'all');
+      setShowGroupMembersDrawer(false);
+      setCreatingGroup(false);
+      setExpandedSeenMsgId(null);
+      setInboxFolder(initialCategory === 'unread' ? 'unread' : 'all');
       if (initialConversationId) {
         const conv = conversations.find((c) => c.id === initialConversationId);
         if (conv?.type === 'class_broadcast') {
           setActiveTab(canSendClassBroadcast(user.role) ? 'class_msg' : 'inbox');
+          setInlineListConvId('');
+        } else if (conv?.type === 'group') {
+          setActiveTab('group_msg');
+          setInlineListConvId(initialConversationId);
         } else {
-          setActiveTab('inbox');
-          setInlineInboxConvId(initialConversationId);
+          setActiveTab('personal_msg');
+          setInlineListConvId(initialConversationId);
         }
         setSelectedConvId(initialConversationId);
-      } else if (initialCategory && initialCategory !== 'all') {
-        setActiveTab('inbox');
-        setInlineInboxConvId('');
+      } else if (initialCategory === 'personal') {
+        setActiveTab('personal_msg');
+        setInlineListConvId('');
+      } else if (initialCategory === 'group') {
+        setActiveTab('group_msg');
+        setInlineListConvId('');
       } else {
-        setActiveTab(defaultRoleTab());
-        setInlineInboxConvId('');
+        setActiveTab('inbox');
+        setInlineListConvId('');
       }
+      forceScrollToBottomRef.current = true;
       void listPendingMessengerMessages().then(setPendingOfflineMsgs);
     }
-  }, [open, initialCategory, initialConversationId, conversations, defaultRoleTab, user.role]);
+  }, [open, initialCategory, initialConversationId, conversations, user.role]);
 
   // Keep offline queue fresh when bootstrap updates
   useEffect(() => {
@@ -407,6 +459,27 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       void listPendingMessengerMessages().then(setPendingOfflineMsgs);
     }
   }, [open, bootstrap]);
+
+  // Authoritative assigned classes for Teachers (no unrestricted fallback when empty)
+  const authoritativeTeacherClasses = useMemo(() => {
+    const raw =
+      (bootstrap?.actor?.assignedClasses && bootstrap.actor.assignedClasses.length > 0
+        ? bootstrap.actor.assignedClasses
+        : user.assignedClasses) || [];
+    const seen = new Map<string, string>();
+    for (const c of raw) {
+      const trimmed = String(c || '').trim();
+      if (!trimmed) continue;
+      const key = normalizeClassToken(trimmed);
+      if (!seen.has(key)) seen.set(key, trimmed);
+    }
+    return Array.from(seen.values());
+  }, [bootstrap?.actor?.assignedClasses, user.assignedClasses]);
+
+  const authoritativeTeacherClassesNorm = useMemo(
+    () => new Set(authoritativeTeacherClasses.map((c) => normalizeClassToken(c))),
+    [authoritativeTeacherClasses]
+  );
 
   // Available classes across directory + school settings + loaded students
   const allSchoolClasses = useMemo(() => {
@@ -427,9 +500,35 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }, [settings.classSubjects, directory, students]);
 
+  // Selectable classes for Student/Guardian messaging: Teachers strictly restricted to assignedClasses
+  const selectableStudentClasses = useMemo(() => {
+    if (!isTeacherUser) return allSchoolClasses;
+    if (authoritativeTeacherClasses.length === 0) return [];
+    const matched = allSchoolClasses.filter((c) =>
+      authoritativeTeacherClassesNorm.has(normalizeClassToken(c))
+    );
+    const seenNorm = new Set(matched.map((c) => normalizeClassToken(c)));
+    const combined = [...matched];
+    for (const ac of authoritativeTeacherClasses) {
+      if (!seenNorm.has(normalizeClassToken(ac))) combined.push(ac);
+    }
+    return combined.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [isTeacherUser, allSchoolClasses, authoritativeTeacherClasses, authoritativeTeacherClassesNorm]);
+
   // Default class for Student selector (Student's own class first if available)
   useEffect(() => {
-    if (selectedStudentClass || allSchoolClasses.length === 0) return;
+    if (selectableStudentClasses.length === 0) {
+      if (selectedStudentClass) setSelectedStudentClass('');
+      return;
+    }
+    if (
+      selectedStudentClass &&
+      selectableStudentClasses.some(
+        (c) => normalizeClassToken(c) === normalizeClassToken(selectedStudentClass)
+      )
+    ) {
+      return;
+    }
     if (isStudentUser) {
       const myDir = directory.find((d) => d.uid === user.uid || d.studentId === user.linkedStudentId);
       if (myDir?.className) {
@@ -442,27 +541,50 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         return;
       }
     }
-    setSelectedStudentClass(allSchoolClasses[0]);
-  }, [selectedStudentClass, allSchoolClasses, isStudentUser, directory, user.uid, user.linkedStudentId, students]);
+    setSelectedStudentClass(selectableStudentClasses[0]);
+  }, [
+    selectedStudentClass,
+    selectableStudentClasses,
+    isStudentUser,
+    directory,
+    user.uid,
+    user.linkedStudentId,
+    students,
+  ]);
 
   useEffect(() => {
-    if (!selectedGuardianClass && allSchoolClasses.length > 0) {
-      setSelectedGuardianClass(allSchoolClasses[0]);
+    if (selectableStudentClasses.length === 0) {
+      if (selectedGuardianClass) setSelectedGuardianClass('');
+      return;
     }
-  }, [selectedGuardianClass, allSchoolClasses]);
+    if (
+      selectedGuardianClass &&
+      selectableStudentClasses.some(
+        (c) => normalizeClassToken(c) === normalizeClassToken(selectedGuardianClass)
+      )
+    ) {
+      return;
+    }
+    setSelectedGuardianClass(selectableStudentClasses[0]);
+  }, [selectedGuardianClass, selectableStudentClasses]);
 
-  // Students in selected class (from directory; supplemented cleanly)
+  // Students in selected class (strictly respecting Teacher assignedClasses)
   const studentsInSelectedClass = useMemo(() => {
     return directory
       .filter((d) => d.role === 'student' && d.uid !== user.uid)
-      .filter((d) => !selectedStudentClass || d.className === selectedStudentClass)
+      .filter((d) => {
+        if (isTeacherUser && !authoritativeTeacherClassesNorm.has(normalizeClassToken(d.className))) {
+          return false;
+        }
+        return !selectedStudentClass || normalizeClassToken(d.className) === normalizeClassToken(selectedStudentClass);
+      })
       .sort((a, b) => {
         const ra = Number(a.roll || 999999);
         const rb = Number(b.roll || 999999);
         if (ra !== rb) return ra - rb;
         return (a.nameBn || a.nameEn).localeCompare(b.nameBn || b.nameEn);
       });
-  }, [directory, user.uid, selectedStudentClass]);
+  }, [directory, user.uid, selectedStudentClass, isTeacherUser, authoritativeTeacherClassesNorm]);
 
   // Teachers / Staff directory options
   const teacherOptions = useMemo(() => {
@@ -486,8 +608,9 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       });
   }, [directory, user.uid, isStudentUser]);
 
-  // Parent / Guardian Cascading Lookup: Class -> Student Name -> Guardian Entry
+  // Parent / Guardian Cascading Lookup: Class -> Student Name -> Verified Guardian Entry (no synthetic ghost UIDs)
   const guardianSelectableStudents = useMemo(() => {
+    if (isTeacherUser && authoritativeTeacherClasses.length === 0) return [];
     const byStudentKey = new Map<
       string,
       {
@@ -499,9 +622,15 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       }
     >();
 
-    // First index all parent entries for the selected class
+    // First index verified parent entries for the selected class
     directory
-      .filter((d) => d.role === 'parent' && (!selectedGuardianClass || d.className === selectedGuardianClass))
+      .filter((d) => {
+        if (d.role !== 'parent') return false;
+        if (isTeacherUser && !authoritativeTeacherClassesNorm.has(normalizeClassToken(d.className))) {
+          return false;
+        }
+        return !selectedGuardianClass || normalizeClassToken(d.className) === normalizeClassToken(selectedGuardianClass);
+      })
       .forEach((p) => {
         const key = String(p.studentId || p.uid);
         const stuName =
@@ -517,9 +646,15 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         });
       });
 
-    // Ensure every student entry in the class is also selectable even if parent account wasn't synced yet
+    // Show unlinked students cleanly with null parentEntry (never synthesize fake UIDs)
     directory
-      .filter((d) => d.role === 'student' && (!selectedGuardianClass || d.className === selectedGuardianClass))
+      .filter((d) => {
+        if (d.role !== 'student') return false;
+        if (isTeacherUser && !authoritativeTeacherClassesNorm.has(normalizeClassToken(d.className))) {
+          return false;
+        }
+        return !selectedGuardianClass || normalizeClassToken(d.className) === normalizeClassToken(selectedGuardianClass);
+      })
       .forEach((s) => {
         const key = String(s.studentId || s.uid);
         if (!byStudentKey.has(key)) {
@@ -527,8 +662,8 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
             directory.find(
               (p) =>
                 p.role === 'parent' &&
-                ((s.studentId && p.studentId === s.studentId) ||
-                  p.uid === `cred_parent_parent_${s.studentId || ''}`)
+                Boolean(s.studentId) &&
+                p.studentId === s.studentId
             ) || null;
           byStudentKey.set(key, {
             studentKey: key,
@@ -546,7 +681,14 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       if (ra !== rb) return ra - rb;
       return a.studentName.localeCompare(b.studentName);
     });
-  }, [directory, selectedGuardianClass, lang]);
+  }, [
+    directory,
+    selectedGuardianClass,
+    lang,
+    isTeacherUser,
+    authoritativeTeacherClasses.length,
+    authoritativeTeacherClassesNorm,
+  ]);
 
   const selectedGuardianOption = useMemo(
     () =>
@@ -586,15 +728,23 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     };
   }, [directory]);
 
-  // Class Message available classes (Teacher uses assignedClasses if non-empty, else all classes; Admin uses all)
+  // Class Message available classes (Admin/Head use all; Teacher strictly restricted to assignedClasses)
   const availableBroadcastClasses = useMemo(() => {
     if (isAdminUser) return allSchoolClasses;
-    const assigned = user.assignedClasses || bootstrap?.actor?.assignedClasses || [];
-    return assigned.length > 0 ? allSchoolClasses.filter((c) => assigned.includes(c)) : allSchoolClasses;
-  }, [allSchoolClasses, isAdminUser, user.assignedClasses, bootstrap?.actor?.assignedClasses]);
+    return selectableStudentClasses;
+  }, [allSchoolClasses, isAdminUser, selectableStudentClasses]);
 
   useEffect(() => {
-    if (!broadcastClass && availableBroadcastClasses.length > 0) {
+    if (availableBroadcastClasses.length === 0) {
+      if (broadcastClass) setBroadcastClass('');
+      return;
+    }
+    if (
+      !broadcastClass ||
+      !availableBroadcastClasses.some(
+        (c) => normalizeClassToken(c) === normalizeClassToken(broadcastClass)
+      )
+    ) {
       setBroadcastClass(availableBroadcastClasses[0]);
     }
   }, [broadcastClass, availableBroadcastClasses]);
@@ -603,10 +753,15 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     if (!broadcastClass) return [];
     const set = new Set<string>();
     students
-      .filter((s) => s.className === broadcastClass && s.section)
+      .filter((s) => normalizeClassToken(s.className) === normalizeClassToken(broadcastClass) && s.section)
       .forEach((s) => set.add(s.section));
     directory
-      .filter((d) => d.role === 'student' && d.className === broadcastClass && d.section)
+      .filter(
+        (d) =>
+          d.role === 'student' &&
+          normalizeClassToken(d.className) === normalizeClassToken(broadcastClass) &&
+          d.section
+      )
       .forEach((d) => {
         if (d.section) set.add(d.section);
       });
@@ -615,49 +770,60 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
 
   const broadcastRecipientPreview = useMemo(() => {
     if (!broadcastClass) return { studentCount: 0, parentCount: 0, total: 0 };
-    const matchedFromStudents = students.filter(
-      (s) =>
-        s.status === 'Active' &&
-        s.className === broadcastClass &&
-        (!broadcastSection || s.section === broadcastSection)
-    );
-    if (matchedFromStudents.length > 0) {
-      const parentUids = new Set(
-        matchedFromStudents
-          .filter((s) => Boolean(s.parentUid || s.guardianName || s.guardianPhone || s.id))
-          .map((s) => s.parentUid || `parent_${s.id}`)
-      );
-      const allowParentCopy =
-        broadcastIncludeParents &&
-        settings.notificationPolicy?.allowTeacherClassBroadcastParentCopy !== false;
-      const parentCount = allowParentCopy ? parentUids.size : 0;
-      return {
-        studentCount: matchedFromStudents.length,
-        parentCount,
-        total: matchedFromStudents.length + parentCount,
-      };
-    }
-
-    const dirStudents = directory.filter(
-      (d) =>
-        d.role === 'student' &&
-        d.className === broadcastClass &&
-        (!broadcastSection || d.section === broadcastSection)
-    );
-    const dirParents = directory.filter(
-      (d) =>
-        d.role === 'parent' &&
-        d.className === broadcastClass &&
-        (!broadcastSection || d.section === broadcastSection)
-    );
+    const classNorm = normalizeClassToken(broadcastClass);
+    const secNorm = broadcastSection ? normalizeClassToken(broadcastSection) : '';
     const allowParentCopy =
       broadcastIncludeParents &&
       settings.notificationPolicy?.allowTeacherClassBroadcastParentCopy !== false;
-    const parentCount = allowParentCopy ? dirParents.length : 0;
+
+    const dirParents = directory.filter(
+      (d) =>
+        d.role === 'parent' &&
+        normalizeClassToken(d.className) === classNorm &&
+        (!secNorm || normalizeClassToken(d.section) === secNorm)
+    );
+    const dirStudents = directory.filter(
+      (d) =>
+        d.role === 'student' &&
+        normalizeClassToken(d.className) === classNorm &&
+        (!secNorm || normalizeClassToken(d.section) === secNorm)
+    );
+
+    const matchedFromStudents = students.filter(
+      (s) =>
+        s.status === 'Active' &&
+        normalizeClassToken(s.className) === classNorm &&
+        (!secNorm || normalizeClassToken(s.section) === secNorm)
+    );
+
+    if (matchedFromStudents.length > 0) {
+      const studentUids = new Set(
+        matchedFromStudents.map((s) => s.ownerUid || `cred_student_${s.id}`)
+      );
+      const uniqueParentUids = new Set<string>();
+      if (allowParentCopy) {
+        matchedFromStudents.forEach((s) => {
+          if (s.parentUid) uniqueParentUids.add(s.parentUid);
+          dirParents
+            .filter((p) => p.studentId === s.id)
+            .forEach((p) => uniqueParentUids.add(p.uid));
+        });
+      }
+      const studentCount = studentUids.size;
+      const parentCount = uniqueParentUids.size;
+      return {
+        studentCount,
+        parentCount,
+        total: studentCount + parentCount,
+      };
+    }
+
+    const parentCount = allowParentCopy ? new Set(dirParents.map((p) => p.uid)).size : 0;
+    const studentCount = new Set(dirStudents.map((d) => d.uid)).size;
     return {
-      studentCount: dirStudents.length,
+      studentCount,
       parentCount,
-      total: dirStudents.length + parentCount,
+      total: studentCount + parentCount,
     };
   }, [students, directory, broadcastClass, broadcastSection, broadcastIncludeParents, settings.notificationPolicy]);
 
@@ -694,14 +860,15 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         (c) =>
           c.type === 'direct' &&
           c.participantUids.includes(target.uid) &&
-          (c.participantUids.includes(user.uid) ||
-            (isAdminUser &&
-              (c.participantUids.includes('school_admin_desk') ||
-                c.participantUids.includes('head_teacher_desk'))))
+          c.participantUids.some((u) => u === user.uid || (u !== target.uid && myDeskAliases.has(u)))
       );
       if (existing) {
         setSelectedConvId(existing.id);
-        if ((existing.unreadByUid?.[user.uid] || 0) > 0) {
+        const convUnread = Array.from(myDeskAliases).reduce(
+          (s, a) => s + Number(existing.unreadByUid?.[a] || 0),
+          0
+        );
+        if (convUnread > 0) {
           void markRead({ conversationId: existing.id });
         }
         return;
@@ -750,8 +917,168 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         setOpeningTarget(false);
       }
     },
-    [conversations, user.uid, isAdminUser, getAuthHeaders, lang, onRefresh, markRead]
+    [conversations, user.uid, myDeskAliases, getAuthHeaders, lang, onRefresh, markRead]
   );
+
+  const loadOlderMessages = useCallback(
+    async (convId: string) => {
+      const meta = bootstrap?.conversationMessageMeta?.[convId];
+      if (!convId || !meta?.hasMore || !meta?.nextCursor || loadingOlderMessages || isOffline) return;
+      if (threadScrollRef.current) {
+        preserveScrollRef.current = {
+          prevHeight: threadScrollRef.current.scrollHeight,
+          prevTop: threadScrollRef.current.scrollTop,
+        };
+      }
+      setLoadingOlderMessages(true);
+      try {
+        const headers = await getAuthHeaders();
+        if (!headers.Authorization) return;
+        const resp = await fetch(
+          `/api/central-messenger/messages?conversationId=${encodeURIComponent(convId)}&cursor=${encodeURIComponent(meta.nextCursor)}&limit=40`,
+          { headers }
+        );
+        if (!resp.ok) {
+          preserveScrollRef.current = null;
+          return;
+        }
+        const data = (await resp.json()) as MessengerMessagesPageResponse;
+        if (!data.ok) {
+          preserveScrollRef.current = null;
+          return;
+        }
+        if (onPatchBootstrap) {
+          onPatchBootstrap((prev) => {
+            const byId = new Map(prev.messages.map((m) => [m.id, m]));
+            for (const m of data.messages || []) byId.set(m.id, m);
+            const merged = Array.from(byId.values()).sort((a, b) =>
+              String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+            );
+            return {
+              ...prev,
+              messages: merged,
+              conversationMessageMeta: {
+                ...(prev.conversationMessageMeta || {}),
+                [convId]: {
+                  hasMore: Boolean(data.hasMore),
+                  nextCursor: data.nextCursor || null,
+                },
+              },
+            };
+          });
+        }
+      } catch {
+        preserveScrollRef.current = null;
+      } finally {
+        setLoadingOlderMessages(false);
+      }
+    },
+    [bootstrap?.conversationMessageMeta, loadingOlderMessages, isOffline, getAuthHeaders, onPatchBootstrap]
+  );
+
+  const loadMoreNotifications = useCallback(async () => {
+    const meta = bootstrap?.notificationsMeta;
+    if (!meta?.hasMore || !meta?.nextCursor || loadingMoreNotifs || isOffline) return;
+    setLoadingMoreNotifs(true);
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers.Authorization) return;
+      const resp = await fetch(
+        `/api/central-messenger/notifications?cursor=${encodeURIComponent(meta.nextCursor)}&limit=40`,
+        { headers }
+      );
+      if (!resp.ok) return;
+      const data = (await resp.json()) as MessengerNotificationsPageResponse;
+      if (!data.ok) return;
+      if (onPatchBootstrap) {
+        onPatchBootstrap((prev) => {
+          const byId = new Map(prev.userNotifications.map((n) => [n.id, n]));
+          for (const n of data.notifications || []) byId.set(n.id, n);
+          const merged = Array.from(byId.values()).sort((a, b) =>
+            String(b.serverSyncTime || b.createdAt || '').localeCompare(
+              String(a.serverSyncTime || a.createdAt || '')
+            )
+          );
+          return {
+            ...prev,
+            userNotifications: merged,
+            notificationsMeta: {
+              hasMore: Boolean(data.hasMore),
+              nextCursor: data.nextCursor || null,
+            },
+          };
+        });
+      }
+    } catch {
+      // ignore network failure
+    } finally {
+      setLoadingMoreNotifs(false);
+    }
+  }, [bootstrap?.notificationsMeta, loadingMoreNotifs, isOffline, getAuthHeaders, onPatchBootstrap]);
+
+  const handleRetryOfflineMessage = useCallback(
+    async (item: PendingMessengerMessage) => {
+      if (retryingOfflineId) return;
+      setRetryingOfflineId(item.clientMessageId);
+      setStatusNotice(null);
+      try {
+        await resetPendingMessengerMessageForRetry(item.clientMessageId);
+        setPendingOfflineMsgs(await listPendingMessengerMessages());
+        if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          setStatusNotice({
+            ok: false,
+            text: lang === 'bn' ? 'ইন্টারনেট সংযোগ নেই।' : 'Currently offline.',
+          });
+          return;
+        }
+        const headers = await getAuthHeaders();
+        const p = item.payload || {};
+        const resp = await fetch('/api/central-messenger/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({
+            kind: item.conversationType,
+            conversationId: item.conversationId,
+            text: item.text,
+            clientMessageId: item.clientMessageId,
+            clientCreatedAt: item.clientCreatedAt,
+            className: p.className,
+            section: p.section,
+            includeParents: p.includeParents,
+          }),
+        });
+        const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (resp.ok && resJson.ok) {
+          await removePendingMessengerMessage(item.clientMessageId);
+          setPendingOfflineMsgs(await listPendingMessengerMessages());
+          notifyMessengerSyncChannel();
+          await onRefresh(true, item.conversationType === 'class_broadcast');
+        } else {
+          await updatePendingMessengerMessageStatus(
+            item.clientMessageId,
+            'Failed',
+            resJson.error || `Error ${resp.status}`
+          );
+          setPendingOfflineMsgs(await listPendingMessengerMessages());
+        }
+      } catch {
+        await updatePendingMessengerMessageStatus(
+          item.clientMessageId,
+          'Failed',
+          lang === 'bn' ? 'নেটওয়ার্ক ত্রুটি — আবার চেষ্টা করুন' : 'Network error — tap Retry'
+        );
+        setPendingOfflineMsgs(await listPendingMessengerMessages());
+      } finally {
+        setRetryingOfflineId(null);
+      }
+    },
+    [retryingOfflineId, isOffline, getAuthHeaders, lang, onRefresh]
+  );
+
+  const handleDiscardOfflineMessage = useCallback(async (clientMessageId: string) => {
+    await removePendingMessengerMessage(clientMessageId);
+    setPendingOfflineMsgs(await listPendingMessengerMessages());
+  }, []);
 
   // Sync active tab's selected target to selectedConvId automatically
   useEffect(() => {
@@ -812,8 +1139,8 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
             ? schoolAdminTarget.nameBn || schoolAdminTarget.nameEn
             : schoolAdminTarget.nameEn || schoolAdminTarget.nameBn,
       });
-    } else if (activeTab === 'inbox') {
-      setSelectedConvId(inlineInboxConvId);
+    } else if (activeTab === 'personal_msg' || activeTab === 'group_msg') {
+      setSelectedConvId(inlineListConvId);
     } else {
       setSelectedConvId('');
     }
@@ -828,48 +1155,45 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     teacherOptions,
     headTeacherTarget,
     schoolAdminTarget,
-    inlineInboxConvId,
+    inlineListConvId,
     lang,
     ensureDirectConversation,
   ]);
 
-  // Compute unread counts across categories
-  const unreadCountsByCategory = useMemo(() => {
-    const map: Record<string, number> = { all: 0, unread: 0, read: 0 };
-    for (const n of notifications) {
-      if (!n.read) {
-        map.all = (map.all || 0) + 1;
-        map.unread = (map.unread || 0) + 1;
-        map[n.category] = (map[n.category] || 0) + 1;
-      } else {
-        map.read = (map.read || 0) + 1;
-      }
-    }
-    for (const c of conversations) {
-      const cUnread = Number(c.unreadByUid?.[user.uid] || 0);
-      if (cUnread > 0) {
-        const cat =
-          c.type === 'group' ? 'group' : c.type === 'class_broadcast' ? 'class_broadcast' : 'personal';
-        map.all = (map.all || 0) + cUnread;
-        map.unread = (map.unread || 0) + cUnread;
-        map[cat] = (map[cat] || 0) + cUnread;
-      }
-    }
-    return map;
-  }, [notifications, conversations, user.uid]);
+  // Automatic-only Inbox Notifications (Personal & Group messages NEVER appear in Inbox)
+  const automaticInboxNotifications = useMemo(() => {
+    return notifications.filter((n) => isAutomaticInboxCategory(n.category));
+  }, [notifications]);
 
-  const filteredNotifications = useMemo(() => {
+  const inboxUnseenCount = useMemo(
+    () => automaticInboxNotifications.filter((n) => !n.read).length,
+    [automaticInboxNotifications]
+  );
+
+  // Separate unread totals for Personal Messages and Group Messages
+  const personalUnreadCount = useMemo(() => {
+    let total = 0;
+    for (const c of conversations) {
+      if (c.type !== 'direct') continue;
+      total += Array.from(myDeskAliases).reduce((sum, alias) => sum + Number(c.unreadByUid?.[alias] || 0), 0);
+    }
+    return total;
+  }, [conversations, myDeskAliases]);
+
+  const groupUnreadCount = useMemo(() => {
+    let total = 0;
+    for (const c of conversations) {
+      if (c.type !== 'group') continue;
+      total += Array.from(myDeskAliases).reduce((sum, alias) => sum + Number(c.unreadByUid?.[alias] || 0), 0);
+    }
+    return total;
+  }, [conversations, myDeskAliases]);
+
+  // Filtered Inbox Notifications (ONLY 2 Folders: All Messages & Unseen)
+  const filteredInboxNotifications = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return notifications
-      .filter((n) => {
-        if (selectedCategory === 'unread') return !n.read;
-        if (selectedCategory === 'read') return n.read;
-        if (selectedCategory === 'failed') {
-          return n.deliveryStatus === 'Failed' || n.pushStatus === 'Failed';
-        }
-        if (selectedCategory !== 'all') return n.category === selectedCategory;
-        return true;
-      })
+    return automaticInboxNotifications
+      .filter((n) => (inboxFolder === 'unread' ? !n.read : true))
       .filter((n) => {
         if (!q) return true;
         return (
@@ -885,12 +1209,12 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         const tb = new Date(b.serverSyncTime || b.eventTime || 0).getTime();
         return tb - ta;
       });
-  }, [notifications, selectedCategory, searchTerm]);
+  }, [automaticInboxNotifications, inboxFolder, searchTerm]);
 
-  const recentConversations = useMemo(() => {
+  const personalConversations = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return conversations
-      .filter((c) => c.type !== 'class_broadcast')
+      .filter((c) => c.type === 'direct')
       .filter((c) => {
         if (!q) return true;
         const names = Object.values(c.participantNames || {}).join(' ').toLowerCase();
@@ -902,7 +1226,28 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       })
       .sort(
         (a, b) =>
-          new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()
+          new Date(b.lastMessageAt || b.updatedAt || 0).getTime() -
+          new Date(a.lastMessageAt || a.updatedAt || 0).getTime()
+      );
+  }, [conversations, searchTerm]);
+
+  const groupConversations = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return conversations
+      .filter((c) => c.type === 'group')
+      .filter((c) => {
+        if (!q) return true;
+        const names = Object.values(c.participantNames || {}).join(' ').toLowerCase();
+        return (
+          (c.title || '').toLowerCase().includes(q) ||
+          (c.lastMessageText || '').toLowerCase().includes(q) ||
+          names.includes(q)
+        );
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.lastMessageAt || b.updatedAt || 0).getTime() -
+          new Date(a.lastMessageAt || a.updatedAt || 0).getTime()
       );
   }, [conversations, searchTerm]);
 
@@ -927,9 +1272,14 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         senderRole: p.senderRole || user.role,
         text: p.text,
         wordCount: p.wordCount,
+        deliveryStatus: 'pending',
         eventTime: p.clientCreatedAt,
         serverSyncTime: '',
-        pendingOffline: true,
+        pendingOffline: p.status !== 'Failed',
+        deliveryFailed: p.status === 'Failed',
+        offlineStatus: p.status,
+        offlineError: p.errorMessage,
+        offlineRetryCount: p.retryCount,
         createdAt: p.clientCreatedAt,
       }));
     const seen = new Set(serverMsgs.map((m) => m.clientMessageId || m.id));
@@ -939,25 +1289,77 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     ];
     return merged.sort(
       (a, b) =>
-        new Date(a.eventTime || a.serverSyncTime || a.createdAt || 0).getTime() -
-        new Date(b.eventTime || b.serverSyncTime || b.createdAt || 0).getTime()
+        new Date(a.eventTime || a.createdAt || a.serverSyncTime || 0).getTime() -
+        new Date(b.eventTime || b.createdAt || b.serverSyncTime || 0).getTime()
     );
   }, [selectedConvId, messages, pendingOfflineMsgs, user]);
 
+  const lastMessageKey =
+    selectedConvMessages.length > 0
+      ? selectedConvMessages[selectedConvMessages.length - 1]?.id || ''
+      : '';
+  const firstMessageKey =
+    selectedConvMessages.length > 0 ? selectedConvMessages[0]?.id || '' : '';
+
+  // WhatsApp-style scroll behavior:
+  // 1) Preserve exact scrollTop when older messages are prepended above.
+  // 2) Auto-scroll to bottom on thread switch, after sending, or when new bottom message arrives while user is near bottom.
   useEffect(() => {
-    if (selectedConvMessages.length > 0) {
-      threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = threadScrollRef.current;
+    if (!el) return;
+
+    if (preserveScrollRef.current) {
+      const { prevHeight, prevTop } = preserveScrollRef.current;
+      preserveScrollRef.current = null;
+      const newHeight = el.scrollHeight;
+      el.scrollTop = Math.max(0, newHeight - prevHeight + prevTop);
+      return;
     }
-  }, [selectedConvMessages.length, selectedConvId]);
+
+    const convChanged = prevConvIdForScrollRef.current !== selectedConvId;
+    prevConvIdForScrollRef.current = selectedConvId;
+
+    if (convChanged || forceScrollToBottomRef.current || wasNearBottomRef.current) {
+      forceScrollToBottomRef.current = false;
+      threadEndRef.current?.scrollIntoView({ behavior: convChanged ? 'auto' : 'smooth' });
+    }
+  }, [selectedConvId, lastMessageKey, firstMessageKey, selectedConvMessages.length]);
+
+  // Automatically mark unread incoming messages in the currently open thread as Seen
+  useEffect(() => {
+    if (!open || !selectedConvId || isOffline || settingsPanel !== null) return;
+    const incomingUnread = selectedConvMessages.filter(
+      (m) =>
+        !m.pendingOffline &&
+        !myDeskAliases.has(m.senderUid) &&
+        !(Array.isArray(m.readByUids) && m.readByUids.includes(user.uid))
+    );
+    const convUnread = selectedConv
+      ? Array.from(myDeskAliases).reduce((s, a) => s + Number(selectedConv.unreadByUid?.[a] || 0), 0)
+      : 0;
+    if (incomingUnread.length === 0 && convUnread === 0) return;
+
+    const latestId = incomingUnread[incomingUnread.length - 1]?.id || `conv_${convUnread}`;
+    const seenKey = `${selectedConvId}::${latestId}`;
+    if (lastAutoSeenKeyRef.current === seenKey) return;
+    lastAutoSeenKeyRef.current = seenKey;
+    void markRead({ conversationId: selectedConvId });
+  }, [
+    open,
+    selectedConvId,
+    selectedConv,
+    selectedConvMessages,
+    isOffline,
+    settingsPanel,
+    myDeskAliases,
+    user.uid,
+    markRead,
+  ]);
 
   const otherParticipantForDm = useMemo(() => {
     if (!selectedConv || selectedConv.type !== 'direct') return null;
     const otherUid =
-      selectedConv.participantUids.find(
-        (u) =>
-          u !== user.uid &&
-          !(isAdminUser && (u === 'school_admin_desk' || u === 'head_teacher_desk'))
-      ) ||
+      selectedConv.participantUids.find((u) => !myDeskAliases.has(u)) ||
       selectedConv.participantUids.find((u) => u !== user.uid) ||
       null;
     if (!otherUid) return null;
@@ -974,7 +1376,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       name: selectedConv.participantNames?.[otherUid] || selectedConv.title || otherUid,
       role: selectedConv.participantRoles?.[otherUid] || 'student',
     };
-  }, [selectedConv, user.uid, isAdminUser, directory, lang]);
+  }, [selectedConv, user.uid, myDeskAliases, directory, lang]);
 
   const isOtherBlocked = useMemo(() => {
     if (!otherParticipantForDm) return false;
@@ -1026,6 +1428,139 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   const isOverWordLimit = wordCount > MAX_MESSENGER_WORDS;
   const isNearWordLimit = wordCount >= 180 && wordCount <= MAX_MESSENGER_WORDS;
 
+  const eligibleGroupDirectoryUsers = useMemo(() => {
+    const q = newGroupMemberSearch.trim().toLowerCase();
+    return directory
+      .filter(
+        (d) =>
+          d.uid !== user.uid &&
+          d.uid !== 'school_admin_desk' &&
+          d.uid !== 'head_teacher_desk' &&
+          (!isTeacherUser ||
+            (d.role !== 'student' && d.role !== 'parent') ||
+            authoritativeTeacherClassesNorm.has(normalizeClassToken(d.className)))
+      )
+      .filter((d) => {
+        if (!q) return true;
+        return (
+          (d.nameBn || '').toLowerCase().includes(q) ||
+          (d.nameEn || '').toLowerCase().includes(q) ||
+          (d.className || '').toLowerCase().includes(q) ||
+          String(d.role).toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 60);
+  }, [directory, user.uid, isTeacherUser, authoritativeTeacherClassesNorm, newGroupMemberSearch]);
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const titleRes = validateTextOnlyMessage(newGroupTitle, 25);
+    if (!titleRes.ok) {
+      setStatusNotice({
+        ok: false,
+        text: lang === 'bn' ? titleRes.errorBn || 'গ্রুপের নাম লিখুন।' : titleRes.errorEn || 'Invalid group name.',
+      });
+      return;
+    }
+    if (selectedNewGroupMemberUids.length === 0) {
+      setStatusNotice({
+        ok: false,
+        text: lang === 'bn' ? 'কমপক্ষে ১ জন সদস্য নির্বাচন করুন।' : 'Select at least 1 member.',
+      });
+      return;
+    }
+    setSubmittingGroup(true);
+    setStatusNotice(null);
+    try {
+      const headers = await getAuthHeaders();
+      const members = selectedNewGroupMemberUids.map((uid) => {
+        const d = directory.find((x) => x.uid === uid);
+        return {
+          uid,
+          role: d ? String(d.role) : 'teacher',
+          name: d ? (lang === 'bn' ? d.nameBn || d.nameEn : d.nameEn || d.nameBn) : uid,
+        };
+      });
+      const resp = await fetch('/api/central-messenger/conversation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          type: 'group',
+          title: titleRes.text,
+          members,
+        }),
+      });
+      const resJson = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        conversation?: MessengerConversation;
+        error?: string;
+      };
+      if (!resp.ok || !resJson.ok || !resJson.conversation) {
+        setStatusNotice({
+          ok: false,
+          text: resJson.error || (lang === 'bn' ? 'গ্রুপ তৈরি করা যায়নি।' : 'Could not create group.'),
+        });
+        return;
+      }
+      setCreatingGroup(false);
+      setNewGroupTitle('');
+      setSelectedNewGroupMemberUids([]);
+      setNewGroupMemberSearch('');
+      setActiveTab('group_msg');
+      setInlineListConvId(resJson.conversation.id);
+      setSelectedConvId(resJson.conversation.id);
+      notifyMessengerSyncChannel();
+      await onRefresh(true, true);
+    } catch {
+      setStatusNotice({ ok: false, text: lang === 'bn' ? 'নেটওয়ার্ক ত্রুটি।' : 'Network error.' });
+    } finally {
+      setSubmittingGroup(false);
+    }
+  };
+
+  const handleGroupMemberAction = async (
+    conversationId: string,
+    action: 'add' | 'remove' | 'set_role' | 'leave',
+    targetUid: string,
+    groupRole?: 'admin' | 'member'
+  ) => {
+    setUpdatingMemberUid(targetUid);
+    setStatusNotice(null);
+    try {
+      const headers = await getAuthHeaders();
+      const dirUser = directory.find((d) => d.uid === targetUid);
+      const resp = await fetch('/api/central-messenger/group-member', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          conversationId,
+          action,
+          targetUid,
+          targetName: dirUser ? (lang === 'bn' ? dirUser.nameBn || dirUser.nameEn : dirUser.nameEn || dirUser.nameBn) : undefined,
+          targetRole: dirUser ? String(dirUser.role) : undefined,
+          groupRole,
+        }),
+      });
+      const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !resJson.ok) {
+        setStatusNotice({ ok: false, text: resJson.error || 'Member update failed' });
+        return;
+      }
+      if (action === 'add') setAddMemberUid('');
+      if (action === 'leave') {
+        setInlineListConvId('');
+        setSelectedConvId('');
+        setShowGroupMembersDrawer(false);
+      }
+      notifyMessengerSyncChannel();
+      await onRefresh(true, true);
+    } catch {
+      setStatusNotice({ ok: false, text: lang === 'bn' ? 'নেটওয়ার্ক ত্রুটি।' : 'Network error.' });
+    } finally {
+      setUpdatingMemberUid(null);
+    }
+  };
+
   const submitTextMessage = async () => {
     setComposerError(null);
     const check = validateTextOnlyMessage(composerText);
@@ -1051,6 +1586,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       : selectedConv?.type === 'group'
         ? 'group'
         : 'direct';
+    forceScrollToBottomRef.current = true;
 
     const payloadBody = {
       kind: convKind,
@@ -1063,7 +1599,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       includeParents: isBroadcastMode ? broadcastIncludeParents : undefined,
     };
 
-    const queueOffline = async () => {
+    const queueOffline = async (status: 'Pending' | 'Failed' = 'Pending', errorMessage?: string) => {
       await enqueuePendingMessengerMessage({
         clientMessageId,
         conversationId:
@@ -1080,6 +1616,9 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
           category: convKind === 'direct' ? 'personal' : convKind,
         },
       });
+      if (status === 'Failed') {
+        await updatePendingMessengerMessageStatus(clientMessageId, 'Failed', errorMessage);
+      }
       setPendingOfflineMsgs(await listPendingMessengerMessages());
       setComposerText('');
     };
@@ -1111,10 +1650,15 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         recipientCount?: number;
       };
       if (!resp.ok || !resJson.ok) {
-        setComposerError(resJson.error || `Error ${resp.status}`);
+        if (resp.status >= 500) {
+          await queueOffline('Failed', resJson.error || `Server error ${resp.status}`);
+        } else {
+          setComposerError(resJson.error || `Error ${resp.status}`);
+        }
         return;
       }
       await removePendingMessengerMessage(clientMessageId).catch(() => {});
+      setPendingOfflineMsgs(await listPendingMessengerMessages());
       setComposerText('');
       if (isBroadcastMode) {
         setStatusNotice({
@@ -1126,7 +1670,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         });
       }
       notifyMessengerSyncChannel();
-      await onRefresh(true);
+      await onRefresh(true, isBroadcastMode);
     } catch {
       await queueOffline();
       setStatusNotice({
@@ -1189,7 +1733,11 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     fontSize?: 'sm' | 'md' | 'lg';
     showPopups?: boolean;
   }) => {
-    setPrefOverride((prev) => ({ ...prev, ...patch }));
+    const normalizedPatch = {
+      ...patch,
+      ...(patch.volume !== undefined ? { volume: normalizeVolumePercent(patch.volume, 75) } : {}),
+    };
+    setPrefOverride((prev) => ({ ...prev, ...normalizedPatch }));
     try {
       const headers = await getAuthHeaders();
       if (!headers.Authorization) return;
@@ -1197,16 +1745,16 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({
-          soundEnabled: patch.soundEnabled !== undefined ? patch.soundEnabled : soundEnabled,
-          soundPreset: patch.soundPreset ?? soundPreset,
-          volume: patch.volume !== undefined ? patch.volume : soundVolume,
-          muteAll: patch.muteAll !== undefined ? patch.muteAll : muteAll,
-          mutedCategories: patch.mutedCategories ?? mutedCategories,
-          themeMode: patch.themeMode ?? themeMode,
-          themeColor: patch.themeColor ?? themeColor,
-          enterToSend: patch.enterToSend !== undefined ? patch.enterToSend : enterToSend,
-          fontSize: patch.fontSize ?? fontSize,
-          showPopups: patch.showPopups !== undefined ? patch.showPopups : showPopups,
+          soundEnabled: normalizedPatch.soundEnabled !== undefined ? normalizedPatch.soundEnabled : soundEnabled,
+          soundPreset: normalizedPatch.soundPreset ?? soundPreset,
+          volume: normalizedPatch.volume !== undefined ? normalizedPatch.volume : soundVolumePct,
+          muteAll: normalizedPatch.muteAll !== undefined ? normalizedPatch.muteAll : muteAll,
+          mutedCategories: normalizedPatch.mutedCategories ?? mutedCategories,
+          themeMode: normalizedPatch.themeMode ?? themeMode,
+          themeColor: normalizedPatch.themeColor ?? themeColor,
+          enterToSend: normalizedPatch.enterToSend !== undefined ? normalizedPatch.enterToSend : enterToSend,
+          fontSize: normalizedPatch.fontSize ?? fontSize,
+          showPopups: normalizedPatch.showPopups !== undefined ? normalizedPatch.showPopups : showPopups,
         }),
       });
       notifyMessengerSyncChannel();
@@ -1231,7 +1779,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         body: JSON.stringify({
           soundEnabled,
           soundPreset,
-          volume: soundVolume,
+          volume: soundVolumePct,
           muteAll,
           mutedCategories,
           themeMode,
@@ -1249,7 +1797,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         }),
       });
       notifyMessengerSyncChannel();
-      await onRefresh(true);
+      await onRefresh(true, true);
     } catch {
       // ignore
     }
@@ -1281,50 +1829,52 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   const borderClass = isMessengerDark ? 'border-slate-800' : 'border-slate-200';
   const msgFontClass = fontSize === 'lg' ? 'text-sm' : fontSize === 'sm' ? 'text-[11px]' : 'text-xs';
 
-  // Role-tailored tab items (Personal Chat & Group Message removed)
+  // Exact menu order per specification:
+  // 1st: Inbox (default), 2nd: Personal Messages, 3rd: Group Messages, 4th+: Role menus
   const roleTabs: Array<{ key: MessengerRoleTab; label: string; badge?: number }> = (() => {
+    const baseTabs: Array<{ key: MessengerRoleTab; label: string; badge?: number }> = [
+      {
+        key: 'inbox',
+        label: lang === 'bn' ? 'ইনবক্স' : 'Inbox',
+        badge: inboxUnseenCount,
+      },
+      {
+        key: 'personal_msg',
+        label: lang === 'bn' ? 'ব্যক্তিগত মেসেজ' : 'Personal Messages',
+        badge: personalUnreadCount,
+      },
+      {
+        key: 'group_msg',
+        label: lang === 'bn' ? 'গ্রুপ মেসেজ' : 'Group Messages',
+        badge: groupUnreadCount,
+      },
+    ];
     if (isStudentUser) {
       return [
+        ...baseTabs,
         { key: 'student_msg', label: lang === 'bn' ? 'শিক্ষার্থী' : 'Student' },
         { key: 'teacher_msg', label: lang === 'bn' ? 'শিক্ষক' : 'Teacher' },
-        {
-          key: 'inbox',
-          label: lang === 'bn' ? 'ইনবক্স ও ইতিহাস' : 'Inbox & History',
-          badge: unreadCountsByCategory.all || 0,
-        },
       ];
     }
     if (isParentUser) {
       return [
+        ...baseTabs,
         { key: 'head_teacher', label: lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher' },
         { key: 'school_admin', label: lang === 'bn' ? 'স্কুল প্রশাসন' : 'School Admin' },
-        {
-          key: 'inbox',
-          label: lang === 'bn' ? 'ইনবক্স ও ইতিহাস' : 'Inbox & History',
-          badge: unreadCountsByCategory.all || 0,
-        },
       ];
     }
     if (isTeacherUser || isAdminUser) {
       return [
+        ...baseTabs,
         { key: 'student_msg', label: lang === 'bn' ? 'শিক্ষার্থী' : 'Student' },
         { key: 'teacher_msg', label: lang === 'bn' ? 'শিক্ষক' : 'Teacher' },
         { key: 'guardian_msg', label: lang === 'bn' ? 'অভিভাবক' : 'Guardian' },
         { key: 'class_msg', label: lang === 'bn' ? 'Class Message' : 'Class Message' },
-        {
-          key: 'inbox',
-          label: lang === 'bn' ? 'ইনবক্স ও ইতিহাস' : 'Inbox & History',
-          badge: unreadCountsByCategory.all || 0,
-        },
       ];
     }
     return [
+      ...baseTabs,
       { key: 'teacher_msg', label: lang === 'bn' ? 'শিক্ষক ও অফিস' : 'Teachers & Office' },
-      {
-        key: 'inbox',
-        label: lang === 'bn' ? 'ইনবক্স ও ইতিহাস' : 'Inbox & History',
-        badge: unreadCountsByCategory.all || 0,
-      },
     ];
   })();
 
@@ -1407,9 +1957,34 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     onBack?: () => void
   ) => {
     const convMuted = selectedConv ? isConvMuted(selectedConv.id) : false;
+    const isGroupConv = selectedConv?.type === 'group';
+    const groupParticipants = isGroupConv ? selectedConv?.participantUids || [] : [];
+    const groupAdmins = new Set(
+      isGroupConv
+        ? Array.isArray(selectedConv?.adminUids) && selectedConv.adminUids.length > 0
+          ? selectedConv.adminUids
+          : selectedConv?.createdBy
+            ? [selectedConv.createdBy]
+            : []
+        : []
+    );
+    const canManageGroup = Boolean(isGroupConv && (groupAdmins.has(user.uid) || isAdminUser));
+    const addableGroupUsers = isGroupConv
+      ? eligibleGroupDirectoryUsers.filter((d) => !groupParticipants.includes(d.uid))
+      : [];
+    const convPageMeta = selectedConv
+      ? bootstrap?.conversationMessageMeta?.[selectedConv.id]
+      : undefined;
     const canBlockOther =
+      !isGroupConv &&
       otherParticipantForDm &&
       !isTargetProtectedFromBlock(otherParticipantForDm.uid, otherParticipantForDm.role);
+
+    const resolvePeerName = (uid: string) => {
+      const d = directory.find((x) => x.uid === uid);
+      if (d) return lang === 'bn' ? d.nameBn || d.nameEn : d.nameEn || d.nameBn;
+      return selectedConv?.participantNames?.[uid] || uid;
+    };
 
     return (
       <div className="flex-1 min-h-0 flex flex-col">
@@ -1427,7 +2002,14 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
               </button>
             )}
             <div className="min-w-0">
-              <div className="text-xs font-bold truncate">{headerTitle}</div>
+              <div className="text-xs font-bold truncate flex items-center gap-1.5">
+                <span className="truncate">{headerTitle}</span>
+                {isGroupConv && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[9px] font-bold shrink-0">
+                    {groupParticipants.length} {lang === 'bn' ? 'সদস্য' : 'members'}
+                  </span>
+                )}
+              </div>
               {headerSubtitle && (
                 <div className={`text-[10px] truncate ${mutedText}`}>{headerSubtitle}</div>
               )}
@@ -1436,6 +2018,16 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
 
           {selectedConv && (
             <div className="flex items-center gap-1.5 shrink-0">
+              {isGroupConv && (
+                <button
+                  type="button"
+                  onClick={() => setShowGroupMembersDrawer((p) => !p)}
+                  className={`px-2 py-1 rounded border ${borderClass} text-[10px] font-semibold inline-flex items-center gap-1`}
+                >
+                  <Users className="w-3 h-3" />
+                  <span>{lang === 'bn' ? 'সদস্য' : 'Members'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleToggleMuteTarget('conversation', selectedConv.id, convMuted, 24)}
@@ -1474,8 +2066,145 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
           )}
         </div>
 
-        {/* Message List */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        {/* Active Group Member Management Drawer */}
+        {isGroupConv && showGroupMembersDrawer && selectedConv && (
+          <div className={`px-3 py-2.5 border-b ${borderClass} ${cardBg} space-y-2 text-xs max-h-48 overflow-y-auto shrink-0`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold">
+                {lang === 'bn' ? 'গ্রুপ সদস্য তালিকা' : 'Group Members'} ({groupParticipants.length})
+              </span>
+              <div className="flex items-center gap-2">
+                {groupParticipants.includes(user.uid) && (
+                  <button
+                    type="button"
+                    disabled={updatingMemberUid === user.uid}
+                    onClick={() => void handleGroupMemberAction(selectedConv.id, 'leave', user.uid)}
+                    className="px-2 py-0.5 rounded border border-rose-500 text-rose-600 text-[10px] font-semibold"
+                  >
+                    {lang === 'bn' ? 'গ্রুপ ছাড়ুন' : 'Leave Group'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowGroupMembersDrawer(false)}
+                  className={`p-0.5 rounded ${mutedText}`}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {canManageGroup && addableGroupUsers.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={addMemberUid}
+                  onChange={(e) => setAddMemberUid(e.target.value)}
+                  className={`flex-1 px-2 py-1 rounded border ${inputBg} text-[11px]`}
+                >
+                  <option value="">{lang === 'bn' ? '-- নতুন সদস্য যোগ করুন --' : '-- Add Member --'}</option>
+                  {addableGroupUsers.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {lang === 'bn' ? u.nameBn || u.nameEn : u.nameEn || u.nameBn} ({u.role})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!addMemberUid || updatingMemberUid === addMemberUid}
+                  onClick={() =>
+                    addMemberUid && void handleGroupMemberAction(selectedConv.id, 'add', addMemberUid)
+                  }
+                  className={`px-2.5 py-1 rounded text-[11px] font-semibold ${palette.primaryBtn} disabled:opacity-40`}
+                >
+                  {lang === 'bn' ? 'যোগ' : 'Add'}
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              {groupParticipants.map((pUid) => {
+                const isMemberAdmin = groupAdmins.has(pUid);
+                const roleLabel = selectedConv.participantRoles?.[pUid] || 'member';
+                return (
+                  <div
+                    key={pUid}
+                    className={`flex items-center justify-between gap-2 px-2 py-1 rounded border ${borderClass}`}
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-semibold">{resolvePeerName(pUid)}</span>{' '}
+                      <span className={`text-[10px] ${mutedText}`}>({roleLabel})</span>
+                      {isMemberAdmin && (
+                        <span className="ml-1.5 px-1 py-0.2 rounded bg-emerald-100 text-emerald-900 text-[9px] font-bold">
+                          Admin
+                        </span>
+                      )}
+                    </div>
+                    {canManageGroup && pUid !== user.uid && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={updatingMemberUid === pUid}
+                          onClick={() =>
+                            void handleGroupMemberAction(
+                              selectedConv.id,
+                              'set_role',
+                              pUid,
+                              isMemberAdmin ? 'member' : 'admin'
+                            )
+                          }
+                          className={`px-1.5 py-0.5 rounded border ${borderClass} text-[10px]`}
+                        >
+                          {isMemberAdmin ? 'Member' : 'Make Admin'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingMemberUid === pUid}
+                          onClick={() => void handleGroupMemberAction(selectedConv.id, 'remove', pUid)}
+                          className="px-1.5 py-0.5 rounded border border-rose-400 text-rose-600 text-[10px]"
+                        >
+                          {lang === 'bn' ? 'সরান' : 'Remove'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Message List (Older at top, newest at bottom, WhatsApp-style) */}
+        <div
+          ref={threadScrollRef}
+          onScroll={() => {
+            const el = threadScrollRef.current;
+            if (!el) return;
+            wasNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+          }}
+          className="flex-1 overflow-y-auto p-3 space-y-2.5"
+        >
+          {selectedConv && convPageMeta?.hasMore && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                disabled={loadingOlderMessages || isOffline}
+                onClick={() => void loadOlderMessages(selectedConv.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border ${borderClass} ${subSurfaceBg} text-[11px] font-semibold hover:opacity-90 disabled:opacity-40`}
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>
+                  {loadingOlderMessages
+                    ? lang === 'bn'
+                      ? 'লোড হচ্ছে...'
+                      : 'Loading...'
+                    : lang === 'bn'
+                      ? 'পুরোনো মেসেজ লোড করুন'
+                      : 'Load Older Messages'}
+                </span>
+              </button>
+            </div>
+          )}
+
           {openingTarget && !selectedConv ? (
             <div className={`py-10 text-center text-xs ${mutedText}`}>
               {lang === 'bn' ? 'কথোপকথন লোড হচ্ছে...' : 'Loading conversation...'}
@@ -1488,10 +2217,30 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
             </div>
           ) : (
             selectedConvMessages.map((msg) => {
-              const isMine =
-                msg.senderUid === user.uid ||
-                (isAdminUser &&
-                  (msg.senderUid === 'school_admin_desk' || msg.senderUid === 'head_teacher_desk'));
+              const isMine = myDeskAliases.has(msg.senderUid);
+              const matchedOffline =
+                msg.offlineStatus || msg.deliveryFailed
+                  ? pendingOfflineMsgs.find((p) => p.clientMessageId === (msg.clientMessageId || msg.id))
+                  : undefined;
+
+              // Live Status Computation (Sent -> Delivered -> Seen)
+              const otherReadUids = (Array.isArray(msg.readByUids) ? msg.readByUids : []).filter(
+                (u) => u && u !== msg.senderUid && !myDeskAliases.has(u)
+              );
+              const otherDeliveredUids = (Array.isArray(msg.deliveredToUids) ? msg.deliveredToUids : []).filter(
+                (u) => u && u !== msg.senderUid && !myDeskAliases.has(u)
+              );
+              const isSeen =
+                !msg.pendingOffline &&
+                !msg.deliveryFailed &&
+                (msg.deliveryStatus === 'seen' || Boolean(msg.read) || otherReadUids.length > 0);
+              const isDelivered =
+                !isSeen &&
+                !msg.pendingOffline &&
+                !msg.deliveryFailed &&
+                (msg.deliveryStatus === 'delivered' || otherDeliveredUids.length > 0);
+              const seenDetailsOpen = expandedSeenMsgId === msg.id;
+
               return (
                 <div
                   key={msg.id}
@@ -1499,11 +2248,13 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                 >
                   <div
                     className={`max-w-[85%] rounded-2xl px-3 py-2 ${msgFontClass} ${
-                      isMine
-                        ? `${palette.bubbleOut} rounded-br-sm`
-                        : isMessengerDark
-                          ? 'bg-slate-800 text-slate-100 rounded-bl-sm'
-                          : 'bg-slate-100 text-slate-900 rounded-bl-sm'
+                      msg.deliveryFailed
+                        ? 'bg-rose-900 text-white border border-rose-400 rounded-br-sm'
+                        : isMine
+                          ? `${palette.bubbleOut} rounded-br-sm`
+                          : isMessengerDark
+                            ? 'bg-slate-800 text-slate-100 rounded-bl-sm'
+                            : 'bg-slate-100 text-slate-900 rounded-bl-sm'
                     }`}
                   >
                     {!isMine && (
@@ -1512,7 +2263,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                       </div>
                     )}
                     <p className="whitespace-pre-line break-words leading-relaxed">{msg.text}</p>
-                    <div className="mt-1 flex items-center justify-end gap-1.5 text-[9px] opacity-75">
+                    <div className="mt-1 flex items-center justify-end gap-1.5 text-[9px] opacity-90">
                       <span>
                         {msg.eventTime
                           ? new Date(msg.eventTime).toLocaleTimeString([], {
@@ -1521,8 +2272,104 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                             })
                           : ''}
                       </span>
-                      {msg.pendingOffline && <span>(Offline Queue)</span>}
+                      {isMine && (
+                        msg.deliveryFailed ? (
+                          <span className="font-bold text-amber-200">
+                            {lang === 'bn' ? 'ব্যর্থ' : 'Failed'}
+                          </span>
+                        ) : msg.pendingOffline ? (
+                          <span className="inline-flex items-center gap-0.5 opacity-85">
+                            <Clock className="w-2.5 h-2.5" />
+                            {lang === 'bn' ? 'অপেক্ষমাণ' : 'Queued'}
+                          </span>
+                        ) : isSeen ? (
+                          isGroupConv ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSeenMsgId((cur) => (cur === msg.id ? null : msg.id))
+                              }
+                              className="inline-flex items-center gap-0.5 text-sky-200 font-semibold underline decoration-dotted"
+                              title={lang === 'bn' ? 'কারা দেখেছেন দেখতে ক্লিক করুন' : 'View who read'}
+                            >
+                              <CheckCheck className="w-3 h-3 text-sky-300" />
+                              <span>
+                                {lang === 'bn'
+                                  ? `দেখেছেন (${otherReadUids.length})`
+                                  : `Seen (${otherReadUids.length})`}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-0.5 text-sky-200 font-semibold">
+                              <CheckCheck className="w-3 h-3 text-sky-300" />
+                              <span>{lang === 'bn' ? 'দেখেছেন' : 'Seen'}</span>
+                            </span>
+                          )
+                        ) : isDelivered ? (
+                          <span className="inline-flex items-center gap-0.5 opacity-90">
+                            <CheckCheck className="w-3 h-3" />
+                            <span>{lang === 'bn' ? 'পৌঁছেছে' : 'Delivered'}</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-0.5 opacity-80">
+                            <Check className="w-3 h-3" />
+                            <span>{lang === 'bn' ? 'পাঠানো হয়েছে' : 'Sent'}</span>
+                          </span>
+                        )
+                      )}
                     </div>
+
+                    {/* Group Read Receipts Viewer */}
+                    {isGroupConv && isMine && seenDetailsOpen && otherReadUids.length > 0 && (
+                      <div className="mt-1.5 pt-1.5 border-t border-white/20 text-[10px] space-y-0.5">
+                        <div className="font-semibold opacity-90">
+                          {lang === 'bn' ? 'যাঁরা দেখেছেন:' : 'Read by:'}
+                        </div>
+                        {otherReadUids.map((rUid) => {
+                          const readAt = msg.readAtByUid?.[rUid];
+                          return (
+                            <div key={rUid} className="flex items-center justify-between gap-2 opacity-90">
+                              <span className="truncate">{resolvePeerName(rUid)}</span>
+                              {readAt && (
+                                <span className="whitespace-nowrap opacity-75">
+                                  {new Date(readAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {msg.deliveryFailed && matchedOffline && (
+                      <div className="mt-1.5 pt-1.5 border-t border-white/20 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                        <span className="text-rose-100 truncate max-w-[200px]">
+                          {msg.offlineError || (lang === 'bn' ? 'পাঠানো যায়নি' : 'Failed to send')}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={retryingOfflineId === matchedOffline.clientMessageId}
+                            onClick={() => void handleRetryOfflineMessage(matchedOffline)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-bold hover:bg-amber-400 disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            <span>{lang === 'bn' ? 'পুনরায় চেষ্টা' : 'Retry'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDiscardOfflineMessage(matchedOffline.clientMessageId)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/15 text-white hover:bg-white/25"
+                          >
+                            <Trash2 className="w-2.5 h-2.5" />
+                            <span>{lang === 'bn' ? 'বাদ দিন' : 'Discard'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1534,10 +2381,14 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         {renderTextComposer(
           isOtherBlocked
             ? 'এই ব্যবহারকারীকে আনব্লক না করলে মেসেজ পাঠানো যাবে না...'
-            : 'লিখিত টেক্সট বার্তা লিখুন (সর্বোচ্চ ২০০ শব্দ)...',
+            : isGroupConv
+              ? 'গ্রুপে লিখিত বার্তা লিখুন (সর্বোচ্চ ২০০ শব্দ)...'
+              : 'লিখিত টেক্সট বার্তা লিখুন (সর্বোচ্চ ২০০ শব্দ)...',
           isOtherBlocked
             ? 'Unblock this user before sending messages...'
-            : 'Write plain text message (max 200 words)...',
+            : isGroupConv
+              ? 'Write message to group (max 200 words)...'
+              : 'Write plain text message (max 200 words)...',
           isOtherBlocked || !selectedConv
         )}
       </div>
@@ -1746,7 +2597,11 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                 setActiveTab(tab.key);
                 setStatusNotice(null);
                 setComposerError(null);
-                if (tab.key !== 'inbox') setInlineInboxConvId('');
+                setCreatingGroup(false);
+                setShowGroupMembersDrawer(false);
+                if (tab.key !== 'personal_msg' && tab.key !== 'group_msg') {
+                  setInlineListConvId('');
+                }
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                 activeTab === tab.key
@@ -1956,7 +2811,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                     onChange={(e) => {
                       const preset = e.target.value as MessengerSoundPreset;
                       void handleUpdatePreferences({ soundPreset: preset });
-                      void playMessengerSound(preset, Math.round(soundVolume * 100));
+                      void playMessengerSound(preset, soundVolumePct);
                     }}
                     className={`flex-1 px-2.5 py-1.5 rounded-lg border ${inputBg}`}
                   >
@@ -1968,7 +2823,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                   </select>
                   <button
                     type="button"
-                    onClick={() => void playMessengerSound(soundPreset, Math.round(soundVolume * 100))}
+                    onClick={() => void playMessengerSound(soundPreset, soundVolumePct)}
                     className={`px-3 py-1.5 rounded-lg border font-semibold ${borderClass}`}
                   >
                     {lang === 'bn' ? 'শুনুন' : 'Test'}
@@ -1978,14 +2833,14 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
 
               <div>
                 <label className="block mb-1 font-medium">
-                  {lang === 'bn' ? 'ভলিউম' : 'Volume'} ({Math.round(soundVolume * 100)}%)
+                  {lang === 'bn' ? 'ভলিউম' : 'Volume'} ({soundVolumePct}%)
                 </label>
                 <input
                   type="range"
-                  min={0.1}
-                  max={1}
-                  step={0.1}
-                  value={soundVolume}
+                  min={10}
+                  max={100}
+                  step={5}
+                  value={soundVolumePct}
                   onChange={(e) =>
                     void handleUpdatePreferences({ volume: Number(e.target.value) })
                   }
@@ -2204,6 +3059,13 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
           {/* 1. STUDENT MESSAGING (Student / Teacher / Admin): Class -> Student Name -> Send */}
           {activeTab === 'student_msg' && (
             <div className="flex-1 min-h-0 flex flex-col">
+              {isTeacherUser && authoritativeTeacherClasses.length === 0 && (
+                <div className="mx-3 mt-2 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-xs shrink-0">
+                  {lang === 'bn'
+                    ? 'আপনার অ্যাকাউন্টে এখনো কোনো শ্রেণি (Assigned Class) বরাদ্দ করা নেই। তাই শিক্ষার্থী বার্তা সীমাবদ্ধ রয়েছে।'
+                    : 'No assigned classes are configured for your Teacher account. Student messaging is restricted to assigned classes.'}
+                </div>
+              )}
               <div className={`p-3 border-b ${subSurfaceBg} grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs shrink-0`}>
                 <div>
                   <label className="block mb-1 font-semibold">
@@ -2218,7 +3080,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                     className={`w-full px-3 py-2 rounded-lg border ${inputBg}`}
                   >
                     <option value="">{lang === 'bn' ? '-- ক্লাস নির্বাচন --' : '-- Select Class --'}</option>
-                    {allSchoolClasses.map((cls) => (
+                    {selectableStudentClasses.map((cls) => (
                       <option key={cls} value={cls}>
                         {cls}
                       </option>
@@ -2356,6 +3218,13 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
           {/* 3. GUARDIAN MESSAGING (Teacher / Admin): Class -> Student -> Linked Guardian */}
           {activeTab === 'guardian_msg' && (
             <div className="flex-1 min-h-0 flex flex-col">
+              {isTeacherUser && authoritativeTeacherClasses.length === 0 && (
+                <div className="mx-3 mt-2 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-xs shrink-0">
+                  {lang === 'bn'
+                    ? 'আপনার অ্যাকাউন্টে এখনো কোনো শ্রেণি (Assigned Class) বরাদ্দ করা নেই। তাই অভিভাবক বার্তা সীমাবদ্ধ রয়েছে।'
+                    : 'No assigned classes are configured for your Teacher account. Guardian messaging is restricted to assigned classes.'}
+                </div>
+              )}
               <div className={`p-3 border-b ${subSurfaceBg} grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs shrink-0`}>
                 <div>
                   <label className="block mb-1 font-semibold">
@@ -2370,7 +3239,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                     className={`w-full px-3 py-2 rounded-lg border ${inputBg}`}
                   >
                     <option value="">{lang === 'bn' ? '-- ক্লাস নির্বাচন --' : '-- Select Class --'}</option>
-                    {allSchoolClasses.map((cls) => (
+                    {selectableStudentClasses.map((cls) => (
                       <option key={cls} value={cls}>
                         {cls}
                       </option>
@@ -2537,8 +3406,8 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                 {availableBroadcastClasses.length === 0 ? (
                   <div className="p-6 text-center rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs">
                     {lang === 'bn'
-                      ? 'আপনার অ্যাকাউন্টে এখনো কোনো ক্লাস পাওয়া যায়নি।'
-                      : 'No classes are available for your account.'}
+                      ? 'আপনার অ্যাকাউন্টে এখনো কোনো শ্রেণি (Assigned Class) বরাদ্দ নেই।'
+                      : 'No assigned classes are available for your account.'}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -2606,6 +3475,58 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
                   </div>
                 )}
 
+                {/* Pending/Failed Offline Class Broadcast Queue */}
+                {pendingOfflineMsgs.some((m) => m.conversationType === 'class_broadcast') && (
+                  <div className="space-y-1.5">
+                    <h4 className="text-xs font-bold text-amber-600">
+                      {lang === 'bn' ? 'অফলাইন / ব্যর্থ ব্রডকাস্ট কিউ' : 'Offline / Failed Broadcast Queue'}
+                    </h4>
+                    {pendingOfflineMsgs
+                      .filter((m) => m.conversationType === 'class_broadcast')
+                      .map((qm) => (
+                        <div
+                          key={qm.clientMessageId}
+                          className={`p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                            qm.status === 'Failed'
+                              ? 'border-rose-300 bg-rose-50 text-rose-900'
+                              : `${borderClass} ${subSurfaceBg}`
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold truncate">
+                              {String(qm.payload?.className || '')}{' '}
+                              {qm.payload?.section ? `(${String(qm.payload.section)})` : ''} —{' '}
+                              {qm.status}
+                            </div>
+                            <div className="truncate opacity-85">{qm.text}</div>
+                            {qm.errorMessage && (
+                              <div className="text-[10px] text-rose-700 mt-0.5">{qm.errorMessage}</div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={retryingOfflineId === qm.clientMessageId}
+                              onClick={() => void handleRetryOfflineMessage(qm)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-40"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{lang === 'bn' ? 'পুনরায় চেষ্টা' : 'Retry'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDiscardOfflineMessage(qm.clientMessageId)}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded border ${borderClass}`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>{lang === 'bn' ? 'বাদ দিন' : 'Discard'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
                 {/* Recent Class Message History */}
                 <div className="space-y-2">
                   <h4 className={`text-xs font-bold ${mutedText}`}>
@@ -2638,249 +3559,533 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
             </div>
           )}
 
-          {/* 7. INBOX & MESSAGE HISTORY (Includes inline reply thread for any notification or direct message) */}
+          {/* 1. INBOX (Default Open — ONLY 2 Folders: All Messages & Unseen, ONLY Automatic & School Alerts) */}
           {activeTab === 'inbox' && (
-            inlineInboxConvId && selectedConv ? (
+            <div className="flex-1 min-h-0 flex flex-col">
+              <div className={`p-3 border-b ${borderClass} flex flex-wrap items-center gap-2 shrink-0`}>
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    placeholder={lang === 'bn' ? 'স্বয়ংক্রিয় বার্তা ও নোটিশ খুঁজুন...' : 'Search automatic messages & alerts...'}
+                    className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${inputBg} text-xs`}
+                  />
+                </div>
+                {inboxUnseenCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void markRead({ markAll: true })}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border ${borderClass} text-[11px] font-medium`}
+                  >
+                    <CheckCheck className={`w-3.5 h-3.5 ${palette.accentText}`} />
+                    <span>{lang === 'bn' ? 'সব পঠিত' : 'Mark all seen'}</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Strictly 2 Folders ONLY: All Messages & Unseen (No Seen Folder!) */}
+              <div className={`px-3 py-2 border-b ${borderClass} flex items-center gap-2 shrink-0`}>
+                <button
+                  type="button"
+                  onClick={() => setInboxFolder('all')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold border ${
+                    inboxFolder === 'all'
+                      ? `${palette.tabActive} border-transparent`
+                      : `${borderClass} ${mutedText}`
+                  }`}
+                >
+                  <span>{lang === 'bn' ? 'সকল বার্তা (All Messages)' : 'All Messages'}</span>
+                  <span className={`px-1.5 rounded text-[10px] ${inboxFolder === 'all' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'}`}>
+                    {automaticInboxNotifications.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInboxFolder('unread')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold border ${
+                    inboxFolder === 'unread'
+                      ? `${palette.tabActive} border-transparent`
+                      : `${borderClass} ${mutedText}`
+                  }`}
+                >
+                  <span>{lang === 'bn' ? 'অদেখা (Unseen)' : 'Unseen'}</span>
+                  {inboxUnseenCount > 0 && (
+                    <span className="px-1.5 rounded text-[10px] bg-rose-600 text-white">
+                      {inboxUnseenCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              <div className={`flex-1 overflow-y-auto divide-y ${dividerClass}`}>
+                {filteredInboxNotifications.map((item: UserNotificationItem) => {
+                  const catMeta = MESSENGER_CATEGORY_LIST.find((c) => c.key === item.category);
+                  const isOfficial =
+                    item.isOfficialSchoolMessage || item.category === 'official_announcement';
+                  const hasSyncLag =
+                    item.eventTime &&
+                    item.serverSyncTime &&
+                    Math.abs(
+                      new Date(item.serverSyncTime).getTime() - new Date(item.eventTime).getTime()
+                    ) > 60_000;
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        if (!item.read) void markRead({ notificationIds: [item.id] });
+                      }}
+                      className={`p-3.5 cursor-pointer transition-colors ${
+                        !item.read
+                          ? isMessengerDark
+                            ? 'bg-emerald-950/20'
+                            : 'bg-emerald-50/50'
+                          : isMessengerDark
+                            ? 'hover:bg-slate-900/70'
+                            : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {!item.read && (
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                          )}
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              isMessengerDark
+                                ? 'bg-slate-800 text-slate-300'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {catMeta ? (lang === 'bn' ? catMeta.labelBn : catMeta.labelEn) : item.category}
+                          </span>
+                          {isOfficial && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-[10px] font-bold text-emerald-900">
+                              <Building2 className="w-3 h-3" />
+                              {item.senderName || settings.nameBn}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`text-[10px] ${mutedText} whitespace-nowrap`}>
+                          {item.eventTime
+                            ? new Date(item.eventTime).toLocaleString(
+                                lang === 'bn' ? 'bn-BD' : 'en-US',
+                                { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+                              )
+                            : ''}
+                        </span>
+                      </div>
+                      <h4 className="mt-1 text-xs font-bold">
+                        {lang === 'bn' ? item.titleBn || item.titleEn : item.titleEn || item.titleBn}
+                      </h4>
+                      <p className={`mt-0.5 ${msgFontClass} opacity-90 whitespace-pre-line break-words`}>
+                        {lang === 'bn' ? item.bodyBn || item.bodyEn : item.bodyEn || item.bodyBn}
+                      </p>
+                      <div className={`mt-1.5 flex flex-wrap items-center gap-3 text-[10px] ${mutedText}`}>
+                        {!isOfficial && item.senderName && (
+                          <span>
+                            {lang === 'bn' ? 'প্রেরক:' : 'From:'} {item.senderName}
+                          </span>
+                        )}
+                        {!item.read && (
+                          <span className={`font-semibold ${palette.accentText}`}>
+                            {lang === 'bn' ? 'পঠিত করতে ক্লিক করুন' : 'Tap to mark seen'}
+                          </span>
+                        )}
+                        {hasSyncLag && (
+                          <span className="inline-flex items-center gap-1 text-amber-600">
+                            <Clock className="w-3 h-3" />
+                            {lang === 'bn'
+                              ? `সিঙ্ক: ${new Date(item.serverSyncTime).toLocaleTimeString()}`
+                              : `Synced: ${new Date(item.serverSyncTime).toLocaleTimeString()}`}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {bootstrap?.notificationsMeta?.hasMore && (
+                  <div className="p-3 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingMoreNotifs || isOffline}
+                      onClick={() => void loadMoreNotifications()}
+                      className={`px-4 py-1.5 rounded-lg border ${borderClass} ${subSurfaceBg} text-[11px] font-semibold hover:opacity-90 disabled:opacity-40`}
+                    >
+                      {loadingMoreNotifs
+                        ? lang === 'bn'
+                          ? 'লোড হচ্ছে...'
+                          : 'Loading...'
+                        : lang === 'bn'
+                          ? 'আরও বার্তা লোড করুন'
+                          : 'Load More Messages'}
+                    </button>
+                  </div>
+                )}
+
+                {filteredInboxNotifications.length === 0 && (
+                  <div className={`py-16 text-center text-xs ${mutedText}`}>
+                    {inboxFolder === 'unread'
+                      ? lang === 'bn'
+                        ? 'কোনো অদেখা (Unseen) স্বয়ংক্রিয় বার্তা নেই।'
+                        : 'No unseen automatic messages.'
+                      : lang === 'bn'
+                        ? 'ইনবক্সে এখনো কোনো স্বয়ংক্রিয় স্কুল বার্তা নেই।'
+                        : 'No automatic messages or school alerts yet.'}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 2. PERSONAL MESSAGES (Dedicated Card Section for Role-Scoped 1:1 Chats) */}
+          {activeTab === 'personal_msg' && (
+            inlineListConvId && selectedConv && selectedConv.type === 'direct' ? (
               renderConversationThread(
                 (() => {
-                  if (selectedConv.type === 'direct') {
-                    const otherUid =
-                      selectedConv.participantUids.find(
-                        (u) =>
-                          u !== user.uid &&
-                          !(isAdminUser && (u === 'school_admin_desk' || u === 'head_teacher_desk'))
-                      ) || '';
-                    const other = directory.find((d) => d.uid === otherUid);
-                    return other
-                      ? lang === 'bn'
-                        ? other.nameBn || other.nameEn
-                        : other.nameEn || other.nameBn
-                      : selectedConv.participantNames?.[otherUid] || selectedConv.title || '';
-                  }
-                  return selectedConv.title;
+                  const otherUid =
+                    selectedConv.participantUids.find((u) => !myDeskAliases.has(u)) || '';
+                  const other = directory.find((d) => d.uid === otherUid);
+                  return other
+                    ? lang === 'bn'
+                      ? other.nameBn || other.nameEn
+                      : other.nameEn || other.nameBn
+                    : selectedConv.participantNames?.[otherUid] || selectedConv.title || '';
                 })(),
-                selectedConv.type === 'direct'
-                  ? lang === 'bn'
-                    ? 'সরাসরি বার্তা'
-                    : 'Direct Message'
-                  : selectedConv.type,
+                lang === 'bn' ? 'ব্যক্তিগত কথোপকথন' : 'Personal Conversation',
                 () => {
-                  setInlineInboxConvId('');
+                  setInlineListConvId('');
                   setSelectedConvId('');
                 }
               )
             ) : (
               <div className="flex-1 min-h-0 flex flex-col">
-                <div className={`p-3 border-b ${borderClass} flex flex-wrap items-center gap-2 shrink-0`}>
+                <div className={`p-3 border-b ${borderClass} ${subSurfaceBg} flex flex-wrap items-center justify-between gap-2 shrink-0`}>
                   <div className="relative flex-1 min-w-[180px]">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder={lang === 'bn' ? 'বার্তা বা কথোপকথন খুঁজুন...' : 'Search messages...'}
+                      placeholder={lang === 'bn' ? 'ব্যক্তিগত চ্যাট খুঁজুন...' : 'Search personal messages...'}
                       className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${inputBg} text-xs`}
                     />
                   </div>
-                  {(unreadCountsByCategory.all || 0) > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {isParentUser ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('head_teacher')}
+                          className={`px-2.5 py-1.5 rounded-lg font-semibold ${palette.primaryBtn}`}
+                        >
+                          + {lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('school_admin')}
+                          className={`px-2.5 py-1.5 rounded-lg border ${borderClass} font-semibold`}
+                        >
+                          + {lang === 'bn' ? 'স্কুল প্রশাসন' : 'School Admin'}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {(isStudentUser || isTeacherUser || isAdminUser) && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('student_msg')}
+                            className={`px-2.5 py-1.5 rounded-lg font-semibold ${palette.primaryBtn}`}
+                          >
+                            + {lang === 'bn' ? 'শিক্ষার্থী' : 'Student'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('teacher_msg')}
+                          className={`px-2.5 py-1.5 rounded-lg border ${borderClass} font-semibold`}
+                        >
+                          + {lang === 'bn' ? 'শিক্ষক' : 'Teacher'}
+                        </button>
+                        {(isTeacherUser || isAdminUser) && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('guardian_msg')}
+                            className={`px-2.5 py-1.5 rounded-lg border ${borderClass} font-semibold`}
+                          >
+                            + {lang === 'bn' ? 'অভিভাবক' : 'Guardian'}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className={`flex-1 overflow-y-auto p-3 space-y-2`}>
+                  {personalConversations.map((c) => {
+                    const unread = Array.from(myDeskAliases).reduce(
+                      (sum, a) => sum + Number(c.unreadByUid?.[a] || 0),
+                      0
+                    );
+                    const otherUid =
+                      c.participantUids.find((u) => !myDeskAliases.has(u)) || '';
+                    const other = directory.find((d) => d.uid === otherUid);
+                    const peerRole = other?.role || c.participantRoles?.[otherUid] || '';
+                    const title = other
+                      ? lang === 'bn'
+                        ? other.nameBn || other.nameEn
+                        : other.nameEn || other.nameBn
+                      : c.participantNames?.[otherUid] || c.title;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          setInlineListConvId(c.id);
+                          setSelectedConvId(c.id);
+                          if (unread > 0) void markRead({ conversationId: c.id });
+                        }}
+                        className={`w-full text-left p-3 rounded-xl border ${cardBg} hover:opacity-90 flex items-center justify-between gap-3 transition-colors`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold truncate">{title}</span>
+                            {peerRole && (
+                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${subSurfaceBg} border ${borderClass}`}>
+                                {peerRole}
+                              </span>
+                            )}
+                          </div>
+                          <div className={`text-[11px] truncate mt-0.5 ${mutedText}`}>
+                            {c.lastMessageText || (lang === 'bn' ? 'কথোপকথন খুলুন' : 'Open conversation')}
+                          </div>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          {c.lastMessageAt && (
+                            <span className={`text-[10px] ${mutedText}`}>
+                              {new Date(c.lastMessageAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                          {unread > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                              {unread}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {personalConversations.length === 0 && (
+                    <div className={`py-14 text-center text-xs ${mutedText} space-y-2`}>
+                      <MessageCircle className="w-8 h-8 opacity-35 mx-auto" />
+                      <p>
+                        {lang === 'bn'
+                          ? 'কোনো ব্যক্তিগত কথোপকথন নেই। উপরের বোতাম দিয়ে নতুন বার্তা শুরু করুন।'
+                          : 'No personal conversations yet. Start one using the quick options above.'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+
+          {/* 3. GROUP MESSAGES (Active Groups + Preserved Historical Groups) */}
+          {activeTab === 'group_msg' && (
+            creatingGroup ? (
+              <form onSubmit={(e) => void handleCreateGroup(e)} className="flex-1 min-h-0 flex flex-col p-4 space-y-3 overflow-y-auto text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold text-sm">
+                    <Users className="w-4 h-4" />
+                    <span>{lang === 'bn' ? 'নতুন গ্রুপ তৈরি করুন' : 'Create New Group'}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingGroup(false)}
+                    className={`px-2.5 py-1 rounded-lg border ${borderClass}`}
+                  >
+                    {lang === 'bn' ? 'বাতিল' : 'Cancel'}
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block mb-1 font-semibold">
+                    {lang === 'bn' ? 'গ্রুপের নাম' : 'Group Name'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newGroupTitle}
+                    onChange={(e) => setNewGroupTitle(e.target.value)}
+                    placeholder={lang === 'bn' ? 'যেমন: দশম শ্রেণি শিক্ষক প্যানেল' : 'e.g. Class 10 Teachers'}
+                    className={`w-full px-3 py-2 rounded-lg border ${inputBg}`}
+                  />
+                </div>
+
+                <div className="flex-1 min-h-0 flex flex-col space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="font-semibold">
+                      {lang === 'bn' ? 'সদস্য নির্বাচন করুন' : 'Select Members'} ({selectedNewGroupMemberUids.length})
+                    </label>
+                  </div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={newGroupMemberSearch}
+                      onChange={(e) => setNewGroupMemberSearch(e.target.value)}
+                      placeholder={lang === 'bn' ? 'নাম বা রোল লিখে খুঁজুন...' : 'Search name or role...'}
+                      className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${inputBg}`}
+                    />
+                  </div>
+                  <div className={`flex-1 max-h-60 overflow-y-auto border ${borderClass} rounded-xl divide-y ${dividerClass}`}>
+                    {eligibleGroupDirectoryUsers.map((d) => {
+                      const checked = selectedNewGroupMemberUids.includes(d.uid);
+                      return (
+                        <label
+                          key={d.uid}
+                          className="flex items-center justify-between gap-2 p-2.5 cursor-pointer hover:opacity-90"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">
+                              {lang === 'bn' ? d.nameBn || d.nameEn : d.nameEn || d.nameBn}
+                            </div>
+                            <div className={`text-[10px] ${mutedText}`}>
+                              {d.role}
+                              {d.className ? ` · ${d.className}` : ''}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedNewGroupMemberUids((prev) =>
+                                e.target.checked ? [...prev, d.uid] : prev.filter((x) => x !== d.uid)
+                              );
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                    {eligibleGroupDirectoryUsers.length === 0 && (
+                      <div className={`p-4 text-center ${mutedText}`}>
+                        {lang === 'bn' ? 'কোনো সদস্য পাওয়া যায়নি।' : 'No eligible users found.'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={submittingGroup || !newGroupTitle.trim() || selectedNewGroupMemberUids.length === 0}
+                    className={`px-4 py-2 rounded-lg font-semibold ${palette.primaryBtn} disabled:opacity-40`}
+                  >
+                    {submittingGroup
+                      ? '...'
+                      : lang === 'bn'
+                        ? 'গ্রুপ তৈরি করুন'
+                        : 'Create Group'}
+                  </button>
+                </div>
+              </form>
+            ) : inlineListConvId && selectedConv && selectedConv.type === 'group' ? (
+              renderConversationThread(
+                selectedConv.title || (lang === 'bn' ? 'গ্রুপ চ্যাট' : 'Group Chat'),
+                `${selectedConv.participantUids.length} ${lang === 'bn' ? 'জন সদস্য' : 'members'}`,
+                () => {
+                  setInlineListConvId('');
+                  setSelectedConvId('');
+                  setShowGroupMembersDrawer(false);
+                }
+              )
+            ) : (
+              <div className="flex-1 min-h-0 flex flex-col">
+                <div className={`p-3 border-b ${borderClass} ${subSurfaceBg} flex flex-wrap items-center justify-between gap-2 shrink-0`}>
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      placeholder={lang === 'bn' ? 'গ্রুপ খুঁজুন...' : 'Search groups...'}
+                      className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${inputBg} text-xs`}
+                    />
+                  </div>
+                  {canCreateGroupChat(user.role, settings.notificationPolicy) && (
                     <button
                       type="button"
-                      onClick={() => void markRead({ markAll: true })}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border ${borderClass} text-[11px] font-medium`}
+                      onClick={() => setCreatingGroup(true)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 ${palette.primaryBtn}`}
                     >
-                      <CheckCheck className={`w-3.5 h-3.5 ${palette.accentText}`} />
-                      <span>{lang === 'bn' ? 'সব পঠিত' : 'Mark all read'}</span>
+                      <Users className="w-3.5 h-3.5" />
+                      <span>{lang === 'bn' ? '+ নতুন গ্রুপ' : '+ New Group'}</span>
                     </button>
                   )}
                 </div>
 
-                {/* Categories Filter (Excluding legacy Group label unless filtered) */}
-                <div className={`px-3 py-2 border-b ${borderClass} flex items-center gap-1.5 overflow-x-auto shrink-0`}>
-                  {MESSENGER_CATEGORY_LIST.filter((c) => c.key !== 'group').map((cat) => {
-                    const count = unreadCountsByCategory[cat.key] || 0;
-                    const active = selectedCategory === cat.key;
+                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  {groupConversations.map((c) => {
+                    const unread = Array.from(myDeskAliases).reduce(
+                      (sum, a) => sum + Number(c.unreadByUid?.[a] || 0),
+                      0
+                    );
                     return (
                       <button
-                        key={cat.key}
+                        key={c.id}
                         type="button"
-                        onClick={() => setSelectedCategory(cat.key)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap border ${
-                          active
-                            ? `${palette.tabActive} border-transparent`
-                            : `${borderClass} ${mutedText}`
-                        }`}
+                        onClick={() => {
+                          setInlineListConvId(c.id);
+                          setSelectedConvId(c.id);
+                          setShowGroupMembersDrawer(false);
+                          if (unread > 0) void markRead({ conversationId: c.id });
+                        }}
+                        className={`w-full text-left p-3 rounded-xl border ${cardBg} hover:opacity-90 flex items-center justify-between gap-3`}
                       >
-                        <span>{lang === 'bn' ? cat.labelBn : cat.labelEn}</span>
-                        {count > 0 && (
-                          <span className="px-1 rounded text-[10px] bg-rose-600 text-white">
-                            {count}
-                          </span>
-                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold truncate">{c.title}</span>
+                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${subSurfaceBg} border ${borderClass}`}>
+                              {c.participantUids.length} {lang === 'bn' ? 'সদস্য' : 'members'}
+                            </span>
+                          </div>
+                          <div className={`text-[11px] truncate mt-0.5 ${mutedText}`}>
+                            {c.lastMessageText || (lang === 'bn' ? 'গ্রুপ চ্যাট খুলুন' : 'Open group chat')}
+                          </div>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          {c.lastMessageAt && (
+                            <span className={`text-[10px] ${mutedText}`}>
+                              {new Date(c.lastMessageAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                          {unread > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                              {unread}
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}
-                </div>
 
-                <div className={`flex-1 overflow-y-auto divide-y ${dividerClass}`}>
-                  {/* Recent Direct Conversations strip so Admins/Teachers/Students/Parents can reply in 1 click */}
-                  {selectedCategory === 'all' && recentConversations.length > 0 && (
-                    <div className={`p-3 space-y-1.5 ${subSurfaceBg}`}>
-                      <div className={`text-[11px] font-bold ${mutedText}`}>
-                        {lang === 'bn' ? 'সাম্প্রতিক কথোপকথন (উত্তর দিতে ক্লিক করুন)' : 'Recent Conversations'}
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                        {recentConversations.slice(0, 6).map((c) => {
-                          const unread = Number(c.unreadByUid?.[user.uid] || 0);
-                          const otherUid =
-                            c.participantUids.find(
-                              (u) =>
-                                u !== user.uid &&
-                                !(
-                                  isAdminUser &&
-                                  (u === 'school_admin_desk' || u === 'head_teacher_desk')
-                                )
-                            ) || '';
-                          const other = directory.find((d) => d.uid === otherUid);
-                          const title =
-                            c.type === 'direct'
-                              ? other
-                                ? lang === 'bn'
-                                  ? other.nameBn || other.nameEn
-                                  : other.nameEn || other.nameBn
-                                : c.participantNames?.[otherUid] || c.title
-                              : c.title;
-                          return (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => {
-                                setInlineInboxConvId(c.id);
-                                setSelectedConvId(c.id);
-                                if (unread > 0) void markRead({ conversationId: c.id });
-                              }}
-                              className={`text-left p-2 rounded-lg border ${cardBg} hover:opacity-90 flex items-center justify-between gap-2`}
-                            >
-                              <div className="min-w-0">
-                                <div className="text-xs font-semibold truncate">{title}</div>
-                                <div className={`text-[10px] truncate ${mutedText}`}>
-                                  {c.lastMessageText || (lang === 'bn' ? 'বার্তা দেখুন' : 'View thread')}
-                                </div>
-                              </div>
-                              {unread > 0 && (
-                                <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] shrink-0">
-                                  {unread}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Notifications / Alerts Feed */}
-                  {filteredNotifications.map((item: UserNotificationItem) => {
-                    const catMeta = MESSENGER_CATEGORY_LIST.find((c) => c.key === item.category);
-                    const isOfficial =
-                      item.isOfficialSchoolMessage || item.category === 'official_announcement';
-                    const hasSyncLag =
-                      item.eventTime &&
-                      item.serverSyncTime &&
-                      Math.abs(
-                        new Date(item.serverSyncTime).getTime() - new Date(item.eventTime).getTime()
-                      ) > 60_000;
-                    return (
-                      <div
-                        key={item.id}
-                        onClick={() => {
-                          if (!item.read) void markRead({ notificationIds: [item.id] });
-                          if (item.conversationId) {
-                            const c = conversations.find((x) => x.id === item.conversationId);
-                            if (c) {
-                              if (c.type === 'class_broadcast' && canSendClassBroadcast(user.role)) {
-                                setActiveTab('class_msg');
-                              } else {
-                                setInlineInboxConvId(c.id);
-                                setSelectedConvId(c.id);
-                              }
-                            }
-                          }
-                        }}
-                        className={`p-3.5 cursor-pointer transition-colors ${
-                          !item.read
-                            ? isMessengerDark
-                              ? 'bg-emerald-950/20'
-                              : 'bg-emerald-50/50'
-                            : isMessengerDark
-                              ? 'hover:bg-slate-900/70'
-                              : 'hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {!item.read && (
-                              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                            )}
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                isMessengerDark
-                                  ? 'bg-slate-800 text-slate-300'
-                                  : 'bg-slate-100 text-slate-700'
-                              }`}
-                            >
-                              {catMeta ? (lang === 'bn' ? catMeta.labelBn : catMeta.labelEn) : item.category}
-                            </span>
-                            {isOfficial && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-[10px] font-bold text-emerald-900">
-                                <Building2 className="w-3 h-3" />
-                                {item.senderName || settings.nameBn}
-                              </span>
-                            )}
-                          </div>
-                          <span className={`text-[10px] ${mutedText} whitespace-nowrap`}>
-                            {item.eventTime
-                              ? new Date(item.eventTime).toLocaleString(
-                                  lang === 'bn' ? 'bn-BD' : 'en-US',
-                                  { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-                                )
-                              : ''}
-                          </span>
-                        </div>
-                        <h4 className="mt-1 text-xs font-bold">
-                          {lang === 'bn' ? item.titleBn || item.titleEn : item.titleEn || item.titleBn}
-                        </h4>
-                        <p className={`mt-0.5 ${msgFontClass} opacity-90 whitespace-pre-line break-words`}>
-                          {lang === 'bn' ? item.bodyBn || item.bodyEn : item.bodyEn || item.bodyBn}
-                        </p>
-                        <div className={`mt-1.5 flex flex-wrap items-center gap-3 text-[10px] ${mutedText}`}>
-                          {!isOfficial && item.senderName && (
-                            <span>
-                              {lang === 'bn' ? 'প্রেরক:' : 'From:'} {item.senderName}
-                            </span>
-                          )}
-                          {item.conversationId && (
-                            <span className={`font-semibold ${palette.accentText}`}>
-                              {lang === 'bn' ? 'উত্তর দিতে ক্লিক করুন →' : 'Click to reply →'}
-                            </span>
-                          )}
-                          {hasSyncLag && (
-                            <span className="inline-flex items-center gap-1 text-amber-600">
-                              <Clock className="w-3 h-3" />
-                              {lang === 'bn'
-                                ? `সিঙ্ক: ${new Date(item.serverSyncTime).toLocaleTimeString()}`
-                                : `Synced: ${new Date(item.serverSyncTime).toLocaleTimeString()}`}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {filteredNotifications.length === 0 && recentConversations.length === 0 && (
-                    <div className={`py-16 text-center text-xs ${mutedText}`}>
-                      {lang === 'bn'
-                        ? 'এই বিভাগে কোনো বার্তা বা নোটিফিকেশন নেই।'
-                        : 'No messages or alerts in this category.'}
+                  {groupConversations.length === 0 && (
+                    <div className={`py-14 text-center text-xs ${mutedText} space-y-2`}>
+                      <Users className="w-8 h-8 opacity-35 mx-auto" />
+                      <p>
+                        {lang === 'bn'
+                          ? 'এখনো কোনো গ্রুপ মেসেজ নেই।'
+                          : 'No group conversations yet.'}
+                      </p>
                     </div>
                   )}
                 </div>

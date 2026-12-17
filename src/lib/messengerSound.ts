@@ -44,6 +44,13 @@ export function unlockMessengerAudio(): void {
   }
 }
 
+export function normalizeVolumePercent(raw: unknown, fallback = 75): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  if (num > 0 && num <= 1) return Math.round(num * 100);
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 export async function playMessengerSound(
   preset: MessengerSoundPreset = 'default_chime',
   volumePct = 70
@@ -57,7 +64,8 @@ export async function playMessengerSound(
     if (ctx.state !== 'running') {
       return { played: false, autoplayBlocked: true };
     }
-    const vol = Math.max(0.05, Math.min(1, (Number(volumePct) || 70) / 100)) * 0.22;
+    const pct = normalizeVolumePercent(volumePct, 70);
+    const vol = Math.max(0.05, Math.min(1, pct / 100)) * 0.22;
     const now = ctx.currentTime;
 
     const scheduleTone = (freq: number, startOffset: number, duration: number, type: OscillatorType) => {

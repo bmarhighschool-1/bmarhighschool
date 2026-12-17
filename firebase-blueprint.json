@@ -661,6 +661,7 @@
       "properties": {
         "type": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
         "title": { "type": "string", "maxLength": 160 },
+        "deskScope": { "type": "string", "enum": ["", "school_admin_desk", "head_teacher_desk"] },
         "participantUids": { "type": "array" },
         "participantNames": { "type": "object" },
         "participantRoles": { "type": "object" },
@@ -673,6 +674,8 @@
         "lastSenderUid": { "type": "string", "maxLength": 128 },
         "lastSenderName": { "type": "string", "maxLength": 160 },
         "unreadByUid": { "type": "object" },
+        "version": { "type": "number" },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 }
@@ -681,7 +684,7 @@
     },
     "MessengerMessage": {
       "title": "MessengerMessage",
-      "description": "Text-only, <=200-word message item belonging to a conversation.",
+      "description": "Text-only, <=200-word message item belonging to a conversation with live Sent/Delivered/Seen receipts.",
       "type": "object",
       "properties": {
         "clientMessageId": { "type": "string", "maxLength": 128 },
@@ -693,7 +696,11 @@
         "text": { "type": "string", "maxLength": 3000 },
         "wordCount": { "type": "number" },
         "category": { "type": "string", "maxLength": 40 },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "sent", "delivered", "seen"] },
+        "deliveredToUids": { "type": "array" },
+        "deliveredAt": { "type": "string", "maxLength": 40 },
         "readByUids": { "type": "array" },
+        "readAtByUid": { "type": "object" },
         "read": { "type": "boolean" },
         "clientCreatedAt": { "type": "string", "maxLength": 40 },
         "eventTime": { "type": "string", "maxLength": 40 },
@@ -704,7 +711,7 @@
     },
     "GroupMember": {
       "title": "GroupMember",
-      "description": "Group chat membership and admin/moderator role entry.",
+      "description": "Group chat membership and moderator permissions.",
       "type": "object",
       "properties": {
         "conversationId": { "type": "string", "maxLength": 128 },
@@ -719,9 +726,10 @@
     },
     "ClassBroadcast": {
       "title": "ClassBroadcast",
-      "description": "Teacher class broadcast history with optional guardian copy.",
+      "description": "Teacher class broadcast history with verified guardian copy.",
       "type": "object",
       "properties": {
+        "clientMessageId": { "type": "string", "maxLength": 128 },
         "conversationId": { "type": "string", "maxLength": 128 },
         "className": { "type": "string", "maxLength": 40 },
         "section": { "type": "string", "maxLength": 40 },
@@ -733,6 +741,8 @@
         "includeParentsCopy": { "type": "boolean" },
         "recipientCount": { "type": "number" },
         "recipientUids": { "type": "array" },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["conversationId", "className", "senderUid", "senderName", "text", "wordCount", "includeParentsCopy", "recipientCount", "createdAt"]
@@ -745,7 +755,11 @@
         "schoolNameBn": { "type": "string", "maxLength": 200 },
         "schoolNameEn": { "type": "string", "maxLength": 200 },
         "title": { "type": "string", "maxLength": 200 },
+        "titleBn": { "type": "string", "maxLength": 200 },
+        "titleEn": { "type": "string", "maxLength": 200 },
         "body": { "type": "string", "maxLength": 3000 },
+        "bodyBn": { "type": "string", "maxLength": 3000 },
+        "bodyEn": { "type": "string", "maxLength": 3000 },
         "wordCount": { "type": "number" },
         "audienceType": { "type": "string", "enum": ["all_students", "all_parents", "all_teachers", "all_staff", "specific_class", "specific_section", "selected_students", "selected_parents"] },
         "targetClass": { "type": "string", "maxLength": 40 },
@@ -757,6 +771,7 @@
         "showPopup": { "type": "boolean" },
         "createdByUid": { "type": "string", "maxLength": 128 },
         "createdByRole": { "type": "string", "maxLength": 60 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["schoolNameBn", "schoolNameEn", "title", "body", "wordCount", "audienceType", "recipientCount", "sendPush", "showPopup", "createdByUid", "createdAt"]
@@ -767,14 +782,18 @@
       "type": "object",
       "properties": {
         "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientRole": { "type": "string", "maxLength": 60 },
         "studentId": { "type": "string", "maxLength": 128 },
+        "studentCode": { "type": "string", "maxLength": 80 },
         "category": { "type": "string", "maxLength": 60 },
         "messageTypeKey": { "type": "string", "maxLength": 60 },
         "titleBn": { "type": "string", "maxLength": 240 },
         "titleEn": { "type": "string", "maxLength": 240 },
         "bodyBn": { "type": "string", "maxLength": 3000 },
         "bodyEn": { "type": "string", "maxLength": 3000 },
+        "senderUid": { "type": "string", "maxLength": 128 },
         "senderName": { "type": "string", "maxLength": 200 },
+        "senderNameEn": { "type": "string", "maxLength": 200 },
         "senderRole": { "type": "string", "maxLength": 60 },
         "isOfficialSchoolMessage": { "type": "boolean" },
         "showPopup": { "type": "boolean" },
@@ -787,6 +806,8 @@
         "conversationId": { "type": "string", "maxLength": 128 },
         "relatedDocId": { "type": "string", "maxLength": 128 },
         "dedupeKey": { "type": "string", "maxLength": 160 },
+        "date": { "type": "string", "maxLength": 40 },
+        "timeLabel": { "type": "string", "maxLength": 60 },
         "eventTime": { "type": "string", "maxLength": 40 },
         "serverSyncTime": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 40 }
@@ -795,7 +816,7 @@
     },
     "NotificationPreference": {
       "title": "NotificationPreference",
-      "description": "User sound, tone, volume, category mute, and mute-all preferences.",
+      "description": "User sound, tone, volume, category mute, mute-all, and messenger theme preferences.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -805,6 +826,12 @@
         "muteAll": { "type": "boolean" },
         "muteAllUntil": { "type": "string", "maxLength": 40 },
         "categorySoundEnabled": { "type": "object" },
+        "mutedCategories": { "type": "array" },
+        "themeMode": { "type": "string", "enum": ["auto", "light", "dark"] },
+        "themeColor": { "type": "string", "enum": ["emerald", "blue", "indigo", "teal", "rose"] },
+        "enterToSend": { "type": "boolean" },
+        "fontSize": { "type": "string", "enum": ["sm", "md", "lg"] },
+        "showPopups": { "type": "boolean" },
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["uid", "soundEnabled", "selectedPreset", "volume", "muteAll", "updatedAt"]
@@ -833,6 +860,7 @@
         "targetId": { "type": "string", "maxLength": 128 },
         "targetLabel": { "type": "string", "maxLength": 160 },
         "muted": { "type": "boolean" },
+        "mutePush": { "type": "boolean" },
         "mutedUntil": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
@@ -866,12 +894,13 @@
         "studentId": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "maxLength": 200 },
         "bodyPreview": { "type": "string", "maxLength": 400 },
-        "status": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "status": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed", "Skipped"] },
         "errorMessage": { "type": "string", "maxLength": 400 },
         "dedupeKey": { "type": "string", "maxLength": 160 },
         "eventTime": { "type": "string", "maxLength": 40 },
         "serverSyncTime": { "type": "string", "maxLength": 40 },
         "retryCount": { "type": "number" },
+        "retriedAt": { "type": "string", "maxLength": 40 },
         "createdByUid": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 }

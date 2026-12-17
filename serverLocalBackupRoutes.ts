@@ -131,7 +131,7 @@ export function registerLocalBackupRoutes(deps: NodeLocalBackupRouteDeps): void 
     }
 
     res.status(cfResp.status);
-    cfResp.headers.forEach((value, key) => {
+    cfResp.headers.forEach((value: string, key: string) => {
       if (key.toLowerCase() !== 'content-length') {
         res.setHeader(key, value);
       }

@@ -628,6 +628,7 @@ export interface SchoolNotificationPolicy {
   allowParentToTeacher?: boolean;
   allowTeacherClassBroadcastParentCopy?: boolean;
   allowStaffGroupChat?: boolean;
+  allowStudentClassGroup?: boolean;
   gateNotifyAdmin?: boolean;
   messageTypes?: Partial<Record<MessageTypePolicyKey, MessageTypeAdminConfig>>;
 }
@@ -692,13 +693,20 @@ export interface MessengerMessageItem {
   text: string;
   wordCount: number;
   category?: string;
+  deliveryStatus?: 'pending' | 'sent' | 'delivered' | 'seen';
+  deliveredToUids?: string[];
+  deliveredAt?: string;
   readByUids?: string[];
+  readAtByUid?: Record<string, string>;
   read?: boolean;
   clientCreatedAt?: string;
   eventTime?: string;
   serverSyncTime?: string;
   pendingOffline?: boolean;
   deliveryFailed?: boolean;
+  offlineStatus?: 'Pending' | 'Syncing' | 'Synced' | 'Failed';
+  offlineError?: string;
+  offlineRetryCount?: number;
   createdAt: string;
 }
 
@@ -708,7 +716,8 @@ export interface GroupMemberRecord {
   groupId?: string;
   uid?: string;
   userUid?: string;
-  displayName: string;
+  name?: string;
+  displayName?: string;
   role: string;
   groupRole?: 'admin' | 'moderator' | 'member';
   addedByUid?: string;
@@ -890,8 +899,14 @@ export interface MessengerDirectoryUser {
   assignedClasses?: string[];
 }
 
+export interface MessengerPaginationMeta {
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
 export interface CentralMessengerBootstrapResponse {
   ok: boolean;
+  storageMode?: 'firestore_documents' | 'snapshot' | string;
   actor: {
     uid: string;
     role: UserRole | string;
@@ -902,6 +917,8 @@ export interface CentralMessengerBootstrapResponse {
   schoolPolicy: SchoolNotificationPolicy;
   conversations: MessengerConversation[];
   messages: MessengerMessageItem[];
+  conversationMessageMeta?: Record<string, MessengerPaginationMeta>;
+  notificationsMeta?: MessengerPaginationMeta;
   groupMembers: GroupMemberRecord[];
   classBroadcasts: ClassBroadcastRecord[];
   schoolAnnouncements: SchoolAnnouncement[];
@@ -914,6 +931,52 @@ export interface CentralMessengerBootstrapResponse {
   unreadCount: number;
   categoryUnreadCounts: Record<string, number>;
   syncedAt: string;
+}
+
+export interface MessengerMessagesPageResponse {
+  ok: boolean;
+  conversationId: string;
+  messages: MessengerMessageItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
+  count: number;
+}
+
+export interface MessengerNotificationsPageResponse {
+  ok: boolean;
+  notifications: UserNotificationItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface MessengerDeltaSyncResponse {
+  ok: boolean;
+  since: string;
+  syncTimestamp: string;
+  conversations: MessengerConversation[];
+  messages: MessengerMessageItem[];
+  groupMembers?: GroupMemberRecord[];
+  notifications: UserNotificationItem[];
+  blockedUsers?: BlockedUserRecord[];
+  preferences?: NotificationPreferenceDoc | null;
+}
+
+export interface MessengerMigrationStatusResponse {
+  ok: boolean;
+  firestoreConfigured: boolean;
+  dryRun: boolean;
+  scanned: Record<string, number>;
+  firestoreCounts?: {
+    conversations: number;
+    messages: number;
+    userNotifications: number;
+    classBroadcasts: number;
+    schoolAnnouncements: number;
+  } | null;
+  written?: number;
+  failed?: number;
+  errors?: string[];
+  completedAt?: string;
 }
 
 export interface LocalBackupFolderMeta {

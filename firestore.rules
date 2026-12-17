@@ -87,8 +87,32 @@ service cloud.firestore {
       );
     }
 
+    function isHeadTeacherOnly() {
+      return isSignedIn() && isAccountActive() && userExists() && userRole() == 'head_teacher';
+    }
+
     function isHeadTeacherOrAdmin() {
-      return isAdmin() || (isSignedIn() && isAccountActive() && userExists() && userRole() == 'head_teacher');
+      return isAdmin() || isHeadTeacherOnly();
+    }
+
+    function isSchoolAdminDeskAllowed(data) {
+      return isAdmin() && (
+        ('deskScope' in data && data.deskScope == 'school_admin_desk') ||
+        ('participantUids' in data && 'school_admin_desk' in data.participantUids)
+      );
+    }
+
+    function isHeadTeacherDeskAllowed(data) {
+      return isHeadTeacherOnly() && (
+        ('deskScope' in data && data.deskScope == 'head_teacher_desk') ||
+        ('participantUids' in data && 'head_teacher_desk' in data.participantUids)
+      );
+    }
+
+    function isConversationParticipant(data) {
+      return request.auth.uid in data.participantUids ||
+        isSchoolAdminDeskAllowed(data) ||
+        isHeadTeacherDeskAllowed(data);
     }
 
     function isTeacherOrAbove() {
@@ -971,12 +995,13 @@ service cloud.firestore {
     function isValidMessengerConversation(data) {
       return data.keys().hasAll(['type', 'title', 'participantUids', 'createdBy', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'type', 'title', 'participantUids', 'participantNames', 'participantRoles',
+          'type', 'title', 'deskScope', 'participantUids', 'participantNames', 'participantRoles',
           'adminUids', 'className', 'section', 'includeParentsCopy',
           'lastMessageText', 'lastMessageAt', 'lastSenderUid', 'lastSenderName',
-          'unreadByUid', 'createdBy', 'createdAt', 'updatedAt'
+          'unreadByUid', 'version', 'serverSyncTime', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         data.type in ['direct', 'group', 'class_broadcast'] &&
+        (!('deskScope' in data) || data.deskScope in ['', 'school_admin_desk', 'head_teacher_desk']) &&
         isTextOnlySafe(data.title, 160) &&
         data.participantUids is list &&
         data.participantUids.size() >= 1 &&
@@ -993,6 +1018,8 @@ service cloud.firestore {
         isValidOptStr(data, 'lastSenderUid', 128) &&
         isValidOptStr(data, 'lastSenderName', 160) &&
         (!('unreadByUid' in data) || (data.unreadByUid is map && data.unreadByUid.size() <= 100)) &&
+        (!('version' in data) || (data.version is number && data.version >= 1)) &&
+        isValidOptStr(data, 'serverSyncTime', 40) &&
         isValidId(data.createdBy) &&
         isValidDateOrTs(data.createdAt) &&
         isValidDateOrTs(data.updatedAt);
@@ -1002,7 +1029,9 @@ service cloud.firestore {
       return data.keys().hasAll(['conversationId', 'conversationType', 'senderUid', 'senderName', 'senderRole', 'text', 'wordCount', 'createdAt']) &&
         data.keys().hasOnly([
           'clientMessageId', 'conversationId', 'conversationType', 'senderUid', 'senderName',
-          'senderRole', 'text', 'wordCount', 'category', 'readByUids', 'read',
+          'senderRole', 'text', 'wordCount', 'category',
+          'deliveryStatus', 'deliveredToUids', 'deliveredAt',
+          'readByUids', 'readAtByUid', 'read',
           'clientCreatedAt', 'eventTime', 'serverSyncTime', 'createdAt'
         ]) &&
         isValidOptStr(data, 'clientMessageId', 128) &&
@@ -1014,7 +1043,11 @@ service cloud.firestore {
         isTextOnlySafe(data.text, 3000) &&
         data.wordCount is number && data.wordCount >= 1 && data.wordCount <= 200 &&
         isValidOptStr(data, 'category', 40) &&
+        (!('deliveryStatus' in data) || data.deliveryStatus in ['pending', 'sent', 'delivered', 'seen']) &&
+        (!('deliveredToUids' in data) || (data.deliveredToUids is list && data.deliveredToUids.size() <= 100 && (data.deliveredToUids.size() == 0 || isValidId(data.deliveredToUids[0])))) &&
+        isValidOptStr(data, 'deliveredAt', 40) &&
         (!('readByUids' in data) || (data.readByUids is list && data.readByUids.size() <= 100 && (data.readByUids.size() == 0 || isValidId(data.readByUids[0])))) &&
+        (!('readAtByUid' in data) || (data.readAtByUid is map && data.readAtByUid.size() <= 100)) &&
         (!('read' in data) || data.read is bool) &&
         isValidOptStr(data, 'clientCreatedAt', 40) &&
         isValidOptStr(data, 'eventTime', 40) &&
@@ -1036,7 +1069,8 @@ service cloud.firestore {
 
     function isValidClassBroadcast(data) {
       return data.keys().hasAll(['conversationId', 'className', 'senderUid', 'senderName', 'text', 'wordCount', 'includeParentsCopy', 'recipientCount', 'createdAt']) &&
-        data.keys().hasOnly(['conversationId', 'className', 'section', 'senderUid', 'senderName', 'senderRole', 'text', 'wordCount', 'includeParentsCopy', 'recipientCount', 'recipientUids', 'createdAt']) &&
+        data.keys().hasOnly(['clientMessageId', 'conversationId', 'className', 'section', 'senderUid', 'senderName', 'senderRole', 'text', 'wordCount', 'includeParentsCopy', 'recipientCount', 'recipientUids', 'eventTime', 'serverSyncTime', 'createdAt']) &&
+        isValidOptStr(data, 'clientMessageId', 128) &&
         isValidId(data.conversationId) &&
         isValidReqStr(data, 'className', 1, 40) &&
         isValidOptStr(data, 'section', 40) &&
@@ -1048,20 +1082,26 @@ service cloud.firestore {
         data.includeParentsCopy is bool &&
         data.recipientCount is number && data.recipientCount >= 0 && data.recipientCount <= 5000 &&
         (!('recipientUids' in data) || (data.recipientUids is list && data.recipientUids.size() <= 500 && (data.recipientUids.size() == 0 || isValidId(data.recipientUids[0])))) &&
+        isValidOptStr(data, 'eventTime', 40) &&
+        isValidOptStr(data, 'serverSyncTime', 40) &&
         isValidDateOrTs(data.createdAt);
     }
 
     function isValidSchoolAnnouncement(data) {
       return data.keys().hasAll(['schoolNameBn', 'schoolNameEn', 'title', 'body', 'wordCount', 'audienceType', 'recipientCount', 'sendPush', 'showPopup', 'createdByUid', 'createdAt']) &&
         data.keys().hasOnly([
-          'schoolNameBn', 'schoolNameEn', 'title', 'body', 'wordCount', 'audienceType',
-          'targetClass', 'targetSection', 'targetStudentIds', 'recipientUids',
-          'recipientCount', 'sendPush', 'showPopup', 'createdByUid', 'createdByRole', 'createdAt'
+          'schoolNameBn', 'schoolNameEn', 'title', 'titleBn', 'titleEn', 'body', 'bodyBn', 'bodyEn',
+          'wordCount', 'audienceType', 'targetClass', 'targetSection', 'targetStudentIds', 'recipientUids',
+          'recipientCount', 'sendPush', 'showPopup', 'createdByUid', 'createdByRole', 'serverSyncTime', 'createdAt'
         ]) &&
         isValidReqStr(data, 'schoolNameBn', 1, 200) &&
         isValidReqStr(data, 'schoolNameEn', 1, 200) &&
         isTextOnlySafe(data.title, 200) &&
+        (!('titleBn' in data) || isTextOnlySafe(data.titleBn, 200)) &&
+        (!('titleEn' in data) || isTextOnlySafe(data.titleEn, 200)) &&
         isTextOnlySafe(data.body, 3000) &&
+        (!('bodyBn' in data) || isTextOnlySafe(data.bodyBn, 3000)) &&
+        (!('bodyEn' in data) || isTextOnlySafe(data.bodyEn, 3000)) &&
         data.wordCount is number && data.wordCount >= 1 && data.wordCount <= 200 &&
         data.audienceType in ['all_students', 'all_parents', 'all_teachers', 'all_staff', 'specific_class', 'specific_section', 'selected_students', 'selected_parents'] &&
         isValidOptStr(data, 'targetClass', 40) &&
@@ -1073,26 +1113,31 @@ service cloud.firestore {
         data.showPopup is bool &&
         isValidId(data.createdByUid) &&
         isValidOptStr(data, 'createdByRole', 60) &&
+        isValidOptStr(data, 'serverSyncTime', 40) &&
         isValidDateOrTs(data.createdAt);
     }
 
     function isValidUserNotification(data) {
       return data.keys().hasAll(['recipientUid', 'category', 'titleBn', 'titleEn', 'bodyBn', 'bodyEn', 'senderName', 'read', 'deliveryStatus', 'eventTime', 'serverSyncTime', 'createdAt']) &&
         data.keys().hasOnly([
-          'recipientUid', 'studentId', 'category', 'messageTypeKey', 'titleBn', 'titleEn',
-          'bodyBn', 'bodyEn', 'senderName', 'senderRole', 'isOfficialSchoolMessage',
+          'recipientUid', 'recipientRole', 'studentId', 'studentCode', 'category', 'messageTypeKey', 'titleBn', 'titleEn',
+          'bodyBn', 'bodyEn', 'senderUid', 'senderName', 'senderNameEn', 'senderRole', 'isOfficialSchoolMessage',
           'showPopup', 'popupDismissed', 'read', 'readAt', 'deliveryStatus', 'pushStatus',
-          'errorReason', 'conversationId', 'relatedDocId', 'dedupeKey', 'eventTime', 'serverSyncTime', 'createdAt'
+          'errorReason', 'conversationId', 'relatedDocId', 'dedupeKey', 'date', 'timeLabel', 'eventTime', 'serverSyncTime', 'createdAt'
         ]) &&
         isValidId(data.recipientUid) &&
+        isValidOptStr(data, 'recipientRole', 60) &&
         isValidOptStr(data, 'studentId', 128) &&
+        isValidOptStr(data, 'studentCode', 80) &&
         isValidReqStr(data, 'category', 1, 60) &&
         isValidOptStr(data, 'messageTypeKey', 60) &&
         isTextOnlySafe(data.titleBn, 240) &&
         isTextOnlySafe(data.titleEn, 240) &&
         isTextOnlySafe(data.bodyBn, 3000) &&
         isTextOnlySafe(data.bodyEn, 3000) &&
+        isValidOptStr(data, 'senderUid', 128) &&
         isValidReqStr(data, 'senderName', 1, 200) &&
+        isValidOptStr(data, 'senderNameEn', 200) &&
         isValidOptStr(data, 'senderRole', 60) &&
         (!('isOfficialSchoolMessage' in data) || data.isOfficialSchoolMessage is bool) &&
         (!('showPopup' in data) || data.showPopup is bool) &&
@@ -1105,6 +1150,8 @@ service cloud.firestore {
         isValidOptStr(data, 'conversationId', 128) &&
         isValidOptStr(data, 'relatedDocId', 128) &&
         isValidOptStr(data, 'dedupeKey', 160) &&
+        isValidOptStr(data, 'date', 40) &&
+        isValidOptStr(data, 'timeLabel', 60) &&
         isValidDateOrTs(data.eventTime) &&
         isValidDateOrTs(data.serverSyncTime) &&
         isValidDateOrTs(data.createdAt);
@@ -1112,7 +1159,10 @@ service cloud.firestore {
 
     function isValidNotificationPreference(data) {
       return data.keys().hasAll(['uid', 'soundEnabled', 'selectedPreset', 'volume', 'muteAll', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'soundEnabled', 'selectedPreset', 'volume', 'muteAll', 'muteAllUntil', 'categorySoundEnabled', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'soundEnabled', 'selectedPreset', 'volume', 'muteAll', 'muteAllUntil',
+          'categorySoundEnabled', 'mutedCategories', 'themeMode', 'themeColor', 'enterToSend', 'fontSize', 'showPopups', 'updatedAt'
+        ]) &&
         isValidId(data.uid) &&
         data.soundEnabled is bool &&
         data.selectedPreset in ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'] &&
@@ -1120,6 +1170,12 @@ service cloud.firestore {
         data.muteAll is bool &&
         isValidOptStr(data, 'muteAllUntil', 40) &&
         (!('categorySoundEnabled' in data) || (data.categorySoundEnabled is map && data.categorySoundEnabled.size() <= 30)) &&
+        (!('mutedCategories' in data) || (data.mutedCategories is list && data.mutedCategories.size() <= 30)) &&
+        (!('themeMode' in data) || data.themeMode in ['auto', 'light', 'dark']) &&
+        (!('themeColor' in data) || data.themeColor in ['emerald', 'blue', 'indigo', 'teal', 'rose']) &&
+        (!('enterToSend' in data) || data.enterToSend is bool) &&
+        (!('fontSize' in data) || data.fontSize in ['sm', 'md', 'lg']) &&
+        (!('showPopups' in data) || data.showPopups is bool) &&
         isValidDateOrTs(data.updatedAt);
     }
 
@@ -1137,12 +1193,13 @@ service cloud.firestore {
 
     function isValidMessageMuteSetting(data) {
       return data.keys().hasAll(['ownerUid', 'targetType', 'targetId', 'muted', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerUid', 'targetType', 'targetId', 'targetLabel', 'muted', 'mutedUntil', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'targetType', 'targetId', 'targetLabel', 'muted', 'mutePush', 'mutedUntil', 'updatedAt']) &&
         isValidId(data.ownerUid) &&
         data.targetType in ['conversation', 'user', 'category'] &&
         isValidReqStr(data, 'targetId', 1, 128) &&
         isValidOptStr(data, 'targetLabel', 160) &&
         data.muted is bool &&
+        (!('mutePush' in data) || data.mutePush is bool) &&
         isValidOptStr(data, 'mutedUntil', 40) &&
         isValidDateOrTs(data.updatedAt);
     }
@@ -1164,7 +1221,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'messageTypeKey', 'category', 'channel', 'recipientUid', 'recipientName', 'studentId',
           'title', 'bodyPreview', 'status', 'errorMessage', 'dedupeKey',
-          'eventTime', 'serverSyncTime', 'retryCount', 'createdByUid', 'createdAt', 'updatedAt'
+          'eventTime', 'serverSyncTime', 'retryCount', 'retriedAt', 'createdByUid', 'createdAt', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'messageTypeKey', 1, 60) &&
         isValidReqStr(data, 'category', 1, 60) &&
@@ -1174,12 +1231,13 @@ service cloud.firestore {
         isValidOptStr(data, 'studentId', 128) &&
         isValidOptStr(data, 'title', 200) &&
         isValidReqStr(data, 'bodyPreview', 1, 400) &&
-        data.status in ['Pending', 'Sent', 'Delivered', 'Failed'] &&
+        data.status in ['Pending', 'Sent', 'Delivered', 'Failed', 'Skipped'] &&
         isValidOptStr(data, 'errorMessage', 400) &&
         isValidOptStr(data, 'dedupeKey', 160) &&
         isValidDateOrTs(data.eventTime) &&
         isValidDateOrTs(data.serverSyncTime) &&
         data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 50 &&
+        isValidOptStr(data, 'retriedAt', 40) &&
         isValidOptStr(data, 'createdByUid', 128) &&
         isValidDateOrTs(data.createdAt) &&
         isValidDateOrTs(data.updatedAt);
@@ -1759,102 +1817,133 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(queueId);
     }
 
-    // 24. Central Messenger Conversations (Direct / Group / Class Broadcast)
+    // 24. Central Messenger Conversations (Direct, Group & Class Broadcast; strict desk & participant isolation)
     match /conversations/{conversationId} {
-      allow get: if isValidId(conversationId) && isSignedIn() && (
-        isAdmin() || request.auth.uid in existing().participantUids
-      );
-      allow list: if isSignedIn() && (
-        isAdmin() || request.auth.uid in resource.data.participantUids
-      );
-      allow create: if isSignedIn() && isValidId(conversationId) && isValidMessengerConversation(incoming()) &&
+      allow get: if isValidId(conversationId) && isSignedIn() && isAccountActive() && isConversationParticipant(existing());
+      allow list: if isSignedIn() && isAccountActive() && isConversationParticipant(resource.data);
+      allow create: if isSignedIn() && isAccountActive() && isValidId(conversationId) && isValidMessengerConversation(incoming()) &&
         incoming().createdBy == request.auth.uid &&
-        request.auth.uid in incoming().participantUids;
-      allow update: if isValidId(conversationId) && isSignedIn() && isValidMessengerConversation(incoming()) &&
+        (
+          incoming().type != 'group' ||
+          isTeacherOrAbove() ||
+          (userExists() && userRole() in ['staff', 'accountant', 'receptionist', 'student'])
+        ) &&
+        (
+          incoming().type != 'group' ||
+          !('adminUids' in incoming()) ||
+          request.auth.uid in incoming().adminUids
+        ) &&
+        (
+          request.auth.uid in incoming().participantUids ||
+          isSchoolAdminDeskAllowed(incoming()) ||
+          isHeadTeacherDeskAllowed(incoming())
+        );
+      allow update: if isValidId(conversationId) && isSignedIn() && isAccountActive() && isValidMessengerConversation(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().type == existing().type &&
+        isConversationParticipant(existing()) &&
         (
-          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['unreadByUid', 'updatedAt', 'serverSyncTime']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessageText', 'lastMessageAt', 'lastSenderUid', 'lastSenderName',
+            'unreadByUid', 'version', 'serverSyncTime', 'updatedAt'
+          ]) ||
           (
-            request.auth.uid in existing().participantUids &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageAt', 'lastSenderUid', 'lastSenderName', 'unreadByUid', 'updatedAt'])
-          ) ||
-          (
-            'adminUids' in existing() &&
-            request.auth.uid in existing().adminUids &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'participantUids', 'participantNames', 'participantRoles', 'adminUids', 'updatedAt'])
+            existing().type == 'group' &&
+            (
+              isHeadTeacherOrAdmin() ||
+              ('adminUids' in existing() && request.auth.uid in existing().adminUids)
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'participantUids', 'participantNames', 'participantRoles',
+              'adminUids', 'version', 'serverSyncTime', 'updatedAt'
+            ])
           )
         );
       allow delete: if isAdmin() && isValidId(conversationId);
     }
 
-    // 25. Central Messenger Text-Only Messages (<=200 words, no HTML/script, participant gated)
+    // 25. Central Messenger Text-Only Messages (<=200 words, no HTML/script, live Sent/Delivered/Seen tracking)
     match /messenger_messages/{messageId} {
-      allow get: if isValidId(messageId) && isSignedIn() && (
-        isAdmin() ||
+      allow get: if isValidId(messageId) && isSignedIn() && isAccountActive() && (
         existing().senderUid == request.auth.uid ||
         (
           exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids
+          isConversationParticipant(get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data)
         )
       );
-      allow list: if isSignedIn() && (
-        isAdmin() ||
+      allow list: if isSignedIn() && isAccountActive() && (
         resource.data.senderUid == request.auth.uid ||
         (
           exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data.participantUids
+          isConversationParticipant(get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data)
         )
       );
-      allow create: if isSignedIn() && isValidId(messageId) && isValidMessengerMessage(incoming()) &&
+      allow create: if isSignedIn() && isAccountActive() && isValidId(messageId) && isValidMessengerMessage(incoming()) &&
         incoming().senderUid == request.auth.uid &&
         exists(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
-        request.auth.uid in get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.participantUids;
-      allow update: if isSignedIn() && isValidId(messageId) && isValidMessengerMessage(incoming()) &&
+        isConversationParticipant(get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data);
+      allow update: if isValidId(messageId) && isSignedIn() && isAccountActive() && isValidMessengerMessage(incoming()) &&
         incoming().senderUid == existing().senderUid &&
         incoming().text == existing().text &&
         incoming().conversationId == existing().conversationId &&
+        incoming().conversationType == existing().conversationType &&
         exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
-        request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['readByUids', 'read']);
+        isConversationParticipant(get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'deliveredToUids', 'deliveredAt', 'deliveryStatus',
+          'readByUids', 'readAtByUid', 'read', 'serverSyncTime'
+        ]);
       allow delete: if isAdmin() && isValidId(messageId);
     }
 
-    // 26. Group Chat Members
+    // 26. Group Chat Members (Active membership management for Group Admins & School Leadership)
     match /group_members/{memberId} {
-      allow get: if isValidId(memberId) && isSignedIn() && (
+      allow get: if isValidId(memberId) && isSignedIn() && isAccountActive() && (
+        existing().userUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
+          isConversationParticipant(get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data)
+        )
+      );
+      allow list: if isSignedIn() && isAccountActive() && (
+        resource.data.userUid == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
+          isConversationParticipant(get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data)
+        )
+      );
+      allow create, update: if isValidId(memberId) && isSignedIn() && isAccountActive() && isValidGroupMember(incoming()) &&
+        exists(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+        get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.type == 'group' &&
+        (
+          isHeadTeacherOrAdmin() ||
+          ('adminUids' in get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data &&
+            request.auth.uid in get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.adminUids) ||
+          get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.createdBy == request.auth.uid
+        );
+      allow delete: if isValidId(memberId) && isSignedIn() && isAccountActive() && (
         isAdmin() ||
         existing().userUid == request.auth.uid ||
         (
           exists(/databases/$(database)/documents/conversations/$(existing().conversationId)) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.participantUids
+          (
+            isHeadTeacherOnly() ||
+            ('adminUids' in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data &&
+              request.auth.uid in get(/databases/$(database)/documents/conversations/$(existing().conversationId)).data.adminUids)
+          )
         )
-      );
-      allow list: if isSignedIn() && (
-        isAdmin() ||
-        resource.data.userUid == request.auth.uid ||
-        (
-          exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data.participantUids
-        )
-      );
-      allow create, update: if isSignedIn() && isValidId(memberId) && isValidGroupMember(incoming()) && (
-        isAdmin() ||
-        isTeacherOrAbove()
-      );
-      allow delete: if isSignedIn() && isValidId(memberId) && (
-        isAdmin() || isTeacherOrAbove() || existing().userUid == request.auth.uid
       );
     }
 
     // 27. Teacher Class Broadcasts
     match /class_broadcasts/{broadcastId} {
-      allow get: if isValidId(broadcastId) && isSignedIn() && (
+      allow get: if isValidId(broadcastId) && isSignedIn() && isAccountActive() && (
         isAdmin() ||
         existing().senderUid == request.auth.uid ||
         ('recipientUids' in existing() && request.auth.uid in existing().recipientUids)
       );
-      allow list: if isSignedIn() && (
+      allow list: if isSignedIn() && isAccountActive() && (
         isAdmin() ||
         resource.data.senderUid == request.auth.uid ||
         ('recipientUids' in resource.data && request.auth.uid in resource.data.recipientUids)
@@ -1867,11 +1956,11 @@ service cloud.firestore {
 
     // 28. Official School Announcements
     match /school_announcements/{announcementId} {
-      allow get: if isValidId(announcementId) && isSignedIn() && (
+      allow get: if isValidId(announcementId) && isSignedIn() && isAccountActive() && (
         isAdmin() ||
         ('recipientUids' in existing() && request.auth.uid in existing().recipientUids)
       );
-      allow list: if isSignedIn() && (
+      allow list: if isSignedIn() && isAccountActive() && (
         isAdmin() ||
         ('recipientUids' in resource.data && request.auth.uid in resource.data.recipientUids)
       );
@@ -1881,24 +1970,33 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(announcementId);
     }
 
-    // 29. User Notifications Inbox (Strictly scoped to recipientUid)
+    // 29. User Notifications Inbox (Strictly scoped to recipientUid & isolated desk inbox)
     match /user_notifications/{notifId} {
-      allow get: if isValidId(notifId) && isSignedIn() && (
-        isAdmin() || existing().recipientUid == request.auth.uid
+      allow get: if isValidId(notifId) && isSignedIn() && isAccountActive() && (
+        existing().recipientUid == request.auth.uid ||
+        (isAdmin() && existing().recipientUid == 'school_admin_desk') ||
+        (isHeadTeacherOnly() && existing().recipientUid == 'head_teacher_desk') ||
+        (isAdmin() && 'isOfficialSchoolMessage' in existing() && existing().isOfficialSchoolMessage == true)
       );
-      allow list: if isSignedIn() && (
-        isAdmin() || resource.data.recipientUid == request.auth.uid
+      allow list: if isSignedIn() && isAccountActive() && (
+        resource.data.recipientUid == request.auth.uid ||
+        (isAdmin() && resource.data.recipientUid == 'school_admin_desk') ||
+        (isHeadTeacherOnly() && resource.data.recipientUid == 'head_teacher_desk') ||
+        (isAdmin() && 'isOfficialSchoolMessage' in resource.data && resource.data.isOfficialSchoolMessage == true)
       );
       allow create: if isStaff() && isValidId(notifId) && isValidUserNotification(incoming());
-      allow update: if isSignedIn() && isValidId(notifId) && isValidUserNotification(incoming()) &&
+      allow update: if isSignedIn() && isAccountActive() && isValidId(notifId) && isValidUserNotification(incoming()) &&
         incoming().recipientUid == existing().recipientUid &&
         incoming().bodyBn == existing().bodyBn &&
         incoming().bodyEn == existing().bodyEn &&
         (
-          isAdmin() ||
           (
-            existing().recipientUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'popupDismissed'])
+            (
+              existing().recipientUid == request.auth.uid ||
+              (isAdmin() && existing().recipientUid == 'school_admin_desk') ||
+              (isHeadTeacherOnly() && existing().recipientUid == 'head_teacher_desk')
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'popupDismissed', 'serverSyncTime'])
           )
         );
       allow delete: if isAdmin() && isValidId(notifId);

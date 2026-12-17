@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  Database,
   Megaphone,
   RefreshCw,
   RotateCcw,
@@ -28,6 +29,7 @@ import type {
   MessageDeliveryLogDoc,
   MessageTypeAdminConfig,
   MessageTypePolicyKey,
+  MessengerMigrationStatusResponse,
   SchoolNotificationPolicy,
   SchoolSettings,
   StudentPrivateRecord,
@@ -103,6 +105,76 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
     'all'
   );
   const [retryingLogId, setRetryingLogId] = useState<string | null>(null);
+
+  // Migration status & historical backfill state
+  const [migrationStatus, setMigrationStatus] = useState<MessengerMigrationStatusResponse | null>(null);
+  const [loadingMigration, setLoadingMigration] = useState(false);
+  const [runningBackfill, setRunningBackfill] = useState(false);
+
+  const canRunBackfill =
+    bootstrap?.actor?.role === 'super_admin' || bootstrap?.actor?.role === 'school_admin';
+
+  const fetchMigrationStatus = useCallback(async () => {
+    setLoadingMigration(true);
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers.Authorization) return;
+      const resp = await fetch('/api/central-messenger/migration-status', { headers });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as MessengerMigrationStatusResponse;
+      if (data?.ok) setMigrationStatus(data);
+    } catch {
+      // ignore offline
+    } finally {
+      setLoadingMigration(false);
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => {
+    void fetchMigrationStatus();
+  }, [fetchMigrationStatus]);
+
+  const handleRunHistoricalBackfill = async () => {
+    setBanner(null);
+    setRunningBackfill(true);
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/central-messenger/migrate-backfill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      const resJson = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        report?: MessengerMigrationStatusResponse;
+        error?: string;
+      };
+      if (!resp.ok || !resJson.ok) {
+        setBanner({
+          ok: false,
+          text: resJson.error || (lang === 'bn' ? 'মাইগ্রেশন ব্যর্থ হয়েছে।' : 'Backfill failed.'),
+        });
+        return;
+      }
+      const written = resJson.report?.written ?? 0;
+      const failed = resJson.report?.failed ?? 0;
+      setBanner({
+        ok: failed === 0,
+        text:
+          lang === 'bn'
+            ? `ঐতিহাসিক মেসেজ মাইগ্রেশন সম্পন্ন: ${written} টি ডকুমেন্ট Firestore-এ সংরক্ষিত হয়েছে${failed > 0 ? ` (${failed} ব্যর্থ)` : ''}।`
+            : `Historical backfill complete: ${written} documents synced to Firestore${failed > 0 ? ` (${failed} failed)` : ''}.`,
+      });
+      await Promise.all([fetchMigrationStatus(), onRefreshBootstrap()]);
+    } catch {
+      setBanner({
+        ok: false,
+        text: lang === 'bn' ? 'নেটওয়ার্ক ত্রুটি।' : 'Network error running migration.',
+      });
+    } finally {
+      setRunningBackfill(false);
+    }
+  };
 
   const classOptions = useMemo(() => getSchoolClassOptions(settings, students), [settings, students]);
   const sectionOptions = useMemo(
@@ -687,6 +759,94 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
             );
           })}
         </div>
+      </div>
+
+      {/* 2b. FIRESTORE DOCUMENT ARCHITECTURE & HISTORICAL BACKFILL */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+                {lang === 'bn'
+                  ? 'Firestore Document-Based মেসেঞ্জার ও ঐতিহাসিক মাইগ্রেশন'
+                  : 'Firestore Document Messaging & Historical Backfill'}
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                {lang === 'bn'
+                  ? 'সক্রিয় মোড ও পুরোনো স্ন্যাপশট থেকে পৃথক Firestore কালেকশনে নিরাপদ ব্যাকফিল স্ট্যাটাস।'
+                  : 'Live storage mode and idempotent snapshot-to-Firestore document parity status.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`px-2.5 py-1 rounded-lg font-semibold ${
+                bootstrap?.storageMode === 'firestore_documents'
+                  ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200'
+                  : 'bg-amber-100 text-amber-900'
+              }`}
+            >
+              {bootstrap?.storageMode === 'firestore_documents'
+                ? 'Firestore Documents'
+                : 'Snapshot Mode'}
+            </span>
+            <button
+              type="button"
+              disabled={loadingMigration}
+              onClick={() => void fetchMigrationStatus()}
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
+              aria-label="Refresh Migration Status"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingMigration ? 'animate-spin' : ''}`} />
+            </button>
+            {canRunBackfill && (
+              <button
+                type="button"
+                disabled={runningBackfill || !migrationStatus?.firestoreConfigured}
+                onClick={() => void handleRunHistoricalBackfill()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white font-semibold disabled:opacity-40"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  {runningBackfill
+                    ? '...'
+                    : lang === 'bn'
+                      ? 'ঐতিহাসিক ডেটা মাইগ্রেট করুন'
+                      : 'Run Historical Backfill'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {migrationStatus && (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+            {(
+              [
+                ['conversations', lang === 'bn' ? 'কথোপকথন' : 'Conversations'],
+                ['messages', lang === 'bn' ? 'মেসেজ' : 'Messages'],
+                ['userNotifications', lang === 'bn' ? 'নোটিফিকেশন' : 'Notifications'],
+                ['classBroadcasts', lang === 'bn' ? 'ব্রডকাস্ট' : 'Broadcasts'],
+                ['schoolAnnouncements', lang === 'bn' ? 'ঘোষণা' : 'Announcements'],
+              ] as const
+            ).map(([k, label]) => {
+              const snapCnt = migrationStatus.scanned?.[k] ?? 0;
+              const fsCnt = migrationStatus.firestoreCounts?.[k] ?? null;
+              return (
+                <div
+                  key={k}
+                  className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
+                >
+                  <div className="text-slate-500 font-medium">{label}</div>
+                  <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                    {fsCnt !== null ? `${fsCnt} FS / ${snapCnt} Snap` : `${snapCnt} Snap`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 3. DELIVERY HISTORY, STATUS & FAILED RETRY */}

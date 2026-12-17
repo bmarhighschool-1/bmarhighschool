@@ -254,10 +254,33 @@ export function canInitiatePersonalChat(
   return false;
 }
 
-export function canCreateGroupChat(role: UserRole | string, policy?: SchoolNotificationPolicy | null): boolean {
-  if (ADMIN_ROLES.has(role as UserRole) || role === 'teacher') return true;
-  if (policy?.allowStaffGroupChat && STAFF_OR_TEACHER_ROLES.has(role as UserRole)) return true;
+export function normalizeClassToken(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^class[\s_-]*/i, '')
+    .replace(/\s+/g, '');
+}
+
+export function canCreateGroupChat(
+  role?: UserRole | string,
+  policy?: SchoolNotificationPolicy | null
+): boolean {
+  if (!role || role === 'scanner' || role === 'parent') return false;
+  if (ADMIN_ROLES.has(role as UserRole)) return true;
+  if (STAFF_OR_TEACHER_ROLES.has(role as UserRole)) {
+    return policy?.allowStaffGroupChat !== false;
+  }
+  if (role === 'student') {
+    return Boolean(policy?.allowStudentClassGroup);
+  }
   return false;
+}
+
+export function isAutomaticInboxCategory(category: string | undefined | null): boolean {
+  const clean = String(category || '').trim().toLowerCase();
+  if (!clean) return true;
+  return clean !== 'personal' && clean !== 'group';
 }
 
 export function canSendClassBroadcast(role: UserRole | string): boolean {

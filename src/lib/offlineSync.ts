@@ -426,6 +426,40 @@ export async function removePendingMessengerMessage(clientMessageId: string): Pr
   }
 }
 
+export async function resetPendingMessengerMessageForRetry(clientMessageId: string): Promise<void> {
+  try {
+    const db = await getOfflineDb();
+    const existing = await db.get('pending_messages', clientMessageId);
+    if (!existing) return;
+    await db.put('pending_messages', {
+      ...existing,
+      status: 'Pending',
+      errorMessage: undefined,
+      updatedAtIso: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readMessengerSyncCursor(uid: string): string {
+  if (typeof window === 'undefined' || !uid) return '';
+  try {
+    return window.localStorage.getItem(`bmar_messenger_sync_cursor_${uid}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeMessengerSyncCursor(uid: string, iso: string): void {
+  if (typeof window === 'undefined' || !uid || !iso) return;
+  try {
+    window.localStorage.setItem(`bmar_messenger_sync_cursor_${uid}`, iso);
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 export const saveMessengerCache = setMessengerCacheSnapshot;
 export const loadMessengerCache = getMessengerCacheSnapshot;
 
