@@ -1,0 +1,1056 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Bootstrapped and assigned school system administrators.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["super_admin", "school_admin"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user account with role and linked student/teacher ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "school_admin", "head_teacher", "teacher", "staff", "accountant", "receptionist", "student", "parent", "scanner"]
+        },
+        "assignmentStatus": { "type": "string", "enum": ["pending", "assigned", "linked"] },
+        "isPrimarySuperAdmin": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "disabled"] },
+        "emailVerified": { "type": "boolean" },
+        "providerId": { "type": "string", "maxLength": 60 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "linkedStudentId": { "type": "string", "maxLength": 128 },
+        "linkedStudentIds": { "type": "array" },
+        "linkedTeacherId": { "type": "string", "maxLength": 128 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "messengerId": { "type": "string", "maxLength": 128 },
+        "pushTokens": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "SchoolSettings": {
+      "title": "SchoolSettings",
+      "description": "Single-school profile, academic settings, and public Cloudinary upload configuration.",
+      "type": "object",
+      "properties": {
+        "nameBn": { "type": "string", "maxLength": 200 },
+        "nameEn": { "type": "string", "maxLength": 200 },
+        "eiin": { "type": "string", "maxLength": 40 },
+        "established": { "type": "string", "maxLength": 40 },
+        "addressBn": { "type": "string", "maxLength": 300 },
+        "addressEn": { "type": "string", "maxLength": 300 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "website": { "type": "string", "maxLength": 240 },
+        "logoUrl": { "type": "string", "maxLength": 1000 },
+        "headTeacherNameBn": { "type": "string", "maxLength": 160 },
+        "headTeacherNameEn": { "type": "string", "maxLength": 160 },
+        "headTeacherPhotoUrl": { "type": "string", "maxLength": 1000 },
+        "missionBn": { "type": "string", "maxLength": 1500 },
+        "missionEn": { "type": "string", "maxLength": 1500 },
+        "aboutBn": { "type": "string", "maxLength": 1500 },
+        "aboutEn": { "type": "string", "maxLength": 1500 },
+        "academicYear": { "type": "string", "maxLength": 20 },
+        "lateEntryTime": { "type": "string", "maxLength": 10 },
+        "earlyExitTime": { "type": "string", "maxLength": 10 },
+        "duplicateScanWindowSec": { "type": "number" },
+        "weeklyHolidays": { "type": "array" },
+        "holidayDates": { "type": "array" },
+        "cloudinaryCloudName": { "type": "string", "maxLength": 120 },
+        "cloudinaryUploadPreset": { "type": "string", "maxLength": 120 },
+        "whatsappEnabled": { "type": "boolean" },
+        "messengerEnabled": { "type": "boolean" },
+        "pushEnabled": { "type": "boolean" },
+        "messengerPageUsername": { "type": "string", "maxLength": 160 },
+        "messengerEnforce24hWindow": { "type": "boolean" },
+        "messengerAllowTagFallback": { "type": "boolean" },
+        "messengerDefaultTag": { "type": "string", "maxLength": 60 },
+        "pushConfig": { "type": "object" },
+        "headTeacherPhone": { "type": "string", "maxLength": 40 },
+        "staffAlertPhones": { "type": "string", "maxLength": 300 },
+        "whatsappTemplates": { "type": "object" },
+        "whatsappTemplatesDisabled": { "type": "object" },
+        "notificationPolicy": { "type": "object" },
+        "classSubjects": { "type": "object" },
+        "rolePermissions": { "type": "object" },
+        "userPermissionOverrides": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nameBn", "nameEn", "eiin", "academicYear", "duplicateScanWindowSec", "whatsappEnabled", "updatedBy", "updatedAt"]
+    },
+    "SchoolSummary": {
+      "title": "SchoolSummary",
+      "description": "Central non-PII aggregate school-wide dashboard counters shared identically across all portals.",
+      "type": "object",
+      "properties": {
+        "totalStudents": { "type": "number" },
+        "activeStudents": { "type": "number" },
+        "totalTeachers": { "type": "number" },
+        "activeTeachers": { "type": "number" },
+        "totalClasses": { "type": "number" },
+        "classList": { "type": "array" },
+        "publishedNoticesCount": { "type": "number" },
+        "activeBannersCount": { "type": "number" },
+        "todayDate": { "type": "string", "maxLength": 20 },
+        "todayAttendanceCount": { "type": "number" },
+        "todayEvaluationsCount": { "type": "number" },
+        "syncedAt": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["totalStudents", "activeStudents", "totalTeachers", "activeTeachers", "totalClasses", "classList", "publishedNoticesCount", "activeBannersCount", "todayDate", "todayAttendanceCount", "todayEvaluationsCount", "updatedBy", "updatedAt"]
+    },
+    "HomeBanner": {
+      "title": "HomeBanner",
+      "description": "Home page promotional or informational banner uploaded to Cloudinary.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 200 },
+        "titleEn": { "type": "string", "maxLength": 200 },
+        "descriptionBn": { "type": "string", "maxLength": 600 },
+        "descriptionEn": { "type": "string", "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "linkUrl": { "type": "string", "maxLength": 500 },
+        "order": { "type": "number" },
+        "active": { "type": "boolean" },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 20 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["titleBn", "titleEn", "imageUrl", "order", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Central notice board announcement with audience targeting and priority.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "bodyBn": { "type": "string", "maxLength": 3000 },
+        "bodyEn": { "type": "string", "maxLength": 3000 },
+        "category": { "type": "string", "enum": ["General", "Important", "Emergency"] },
+        "audience": { "type": "string", "enum": ["All", "Teachers", "Students", "Guardians"] },
+        "targetClass": { "type": "string", "maxLength": 40 },
+        "pinned": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "publishDate": { "type": "string", "maxLength": 20 },
+        "expiryDate": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["Published", "Archived"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["titleBn", "titleEn", "bodyBn", "bodyEn", "category", "audience", "pinned", "publishDate", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "StudentPublicProfile": {
+      "title": "StudentPublicProfile",
+      "description": "School-approved non-PII public student profile visible in the directory.",
+      "type": "object",
+      "properties": {
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "roll": { "type": "string", "maxLength": 20 },
+        "academicYear": { "type": "string", "maxLength": 20 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "bioBn": { "type": "string", "maxLength": 400 },
+        "bioEn": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["Active", "Leave", "Transferred"] },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentCode", "nameBn", "nameEn", "className", "section", "roll", "academicYear", "status", "updatedBy", "updatedAt"]
+    },
+    "StudentPrivateRecord": {
+      "title": "StudentPrivateRecord",
+      "description": "Full student record including guardian contact, birth registration, and PII.",
+      "type": "object",
+      "properties": {
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "admissionNo": { "type": "string", "maxLength": 40 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "dob": { "type": "string", "maxLength": 20 },
+        "gender": { "type": "string", "enum": ["Male", "Female", "Other"] },
+        "bloodGroup": { "type": "string", "maxLength": 10 },
+        "address": { "type": "string", "maxLength": 300 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "roll": { "type": "string", "maxLength": 20 },
+        "academicYear": { "type": "string", "maxLength": 20 },
+        "admissionDate": { "type": "string", "maxLength": 20 },
+        "previousSchool": { "type": "string", "maxLength": 160 },
+        "guardianName": { "type": "string", "maxLength": 160 },
+        "guardianRelation": { "type": "string", "maxLength": 60 },
+        "guardianPhone": { "type": "string", "maxLength": 40 },
+        "guardianWhatsapp": { "type": "string", "maxLength": 40 },
+        "guardianFacebookUrl": { "type": "string", "maxLength": 500 },
+        "guardianMessengerId": { "type": "string", "maxLength": 128 },
+        "pushTokens": { "type": "array" },
+        "guardianOptIn": { "type": "boolean" },
+        "guardianEmail": { "type": "string", "maxLength": 160 },
+        "emergencyContact": { "type": "string", "maxLength": 40 },
+        "birthRegNo": { "type": "string", "maxLength": 80 },
+        "portalUserId": { "type": "string", "maxLength": 80 },
+        "parentPortalUserId": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["Active", "Leave", "Transferred"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentCode", "admissionNo", "nameBn", "nameEn", "className", "section", "roll", "academicYear", "guardianName", "guardianPhone", "guardianOptIn", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "TeacherPublicProfile": {
+      "title": "TeacherPublicProfile",
+      "description": "School-approved public teacher profile for directory display.",
+      "type": "object",
+      "properties": {
+        "teacherCode": { "type": "string", "maxLength": 40 },
+        "roleType": { "type": "string", "enum": ["teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "designationBn": { "type": "string", "maxLength": 120 },
+        "designationEn": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "qualification": { "type": "string", "maxLength": 200 },
+        "experience": { "type": "string", "maxLength": 200 },
+        "joiningDate": { "type": "string", "maxLength": 20 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "bioBn": { "type": "string", "maxLength": 400 },
+        "bioEn": { "type": "string", "maxLength": 400 },
+        "assignedClasses": { "type": "array" },
+        "status": { "type": "string", "enum": ["Active", "OnLeave", "Inactive"] },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherCode", "nameBn", "nameEn", "designationBn", "designationEn", "subject", "status", "updatedBy", "updatedAt"]
+    },
+    "TeacherPrivateRecord": {
+      "title": "TeacherPrivateRecord",
+      "description": "Private teacher/staff profile including contact info and salary.",
+      "type": "object",
+      "properties": {
+        "teacherCode": { "type": "string", "maxLength": 40 },
+        "roleType": { "type": "string", "enum": ["teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "designationBn": { "type": "string", "maxLength": 120 },
+        "designationEn": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "qualification": { "type": "string", "maxLength": 200 },
+        "experience": { "type": "string", "maxLength": 200 },
+        "joiningDate": { "type": "string", "maxLength": 20 },
+        "bloodGroup": { "type": "string", "maxLength": 10 },
+        "address": { "type": "string", "maxLength": 300 },
+        "dob": { "type": "string", "maxLength": 20 },
+        "nidNumber": { "type": "string", "maxLength": 60 },
+        "bioBn": { "type": "string", "maxLength": 400 },
+        "bioEn": { "type": "string", "maxLength": 400 },
+        "portalUserId": { "type": "string", "maxLength": 80 },
+        "linkedStudentIds": { "type": "array" },
+        "phone": { "type": "string", "maxLength": 40 },
+        "facebookProfileUrl": { "type": "string", "maxLength": 500 },
+        "messengerId": { "type": "string", "maxLength": 128 },
+        "pushTokens": { "type": "array" },
+        "email": { "type": "string", "maxLength": 160 },
+        "salaryAmount": { "type": "number" },
+        "assignedClasses": { "type": "array" },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Active", "OnLeave", "Inactive"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherCode", "roleType", "nameBn", "nameEn", "designationBn", "designationEn", "subject", "phone", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "QrToken": {
+      "title": "QrToken",
+      "description": "Opaque secure QR token mapped to a student, teacher, or staff ID card without embedding PII.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "holderType": { "type": "string", "enum": ["student", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "roll": { "type": "string", "maxLength": 20 },
+        "designationBn": { "type": "string", "maxLength": 120 },
+        "designationEn": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "studentId", "studentCode", "nameBn", "nameEn", "className", "section", "roll", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ScannerDevice": {
+      "title": "ScannerDevice",
+      "description": "Registered QR attendance scanner device with Entry/Exit mode and online state.",
+      "type": "object",
+      "properties": {
+        "deviceCode": { "type": "string", "maxLength": 60 },
+        "name": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 160 },
+        "mode": { "type": "string", "enum": ["Entry", "Exit", "General"] },
+        "active": { "type": "boolean" },
+        "online": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceCode", "name", "location", "mode", "active", "online", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AttendanceEvent": {
+      "title": "AttendanceEvent",
+      "description": "QR or manual attendance event with duplicate-prevention operationId.",
+      "type": "object",
+      "properties": {
+        "personType": { "type": "string", "enum": ["student", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "studentNameBn": { "type": "string", "maxLength": 160 },
+        "studentNameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "date": { "type": "string", "maxLength": 20 },
+        "timeLabel": { "type": "string", "maxLength": 20 },
+        "eventType": { "type": "string", "enum": ["Entry", "Exit", "Manual_Present", "Manual_Absent", "Manual_Late"] },
+        "subject": { "type": "string", "maxLength": 100 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceName": { "type": "string", "maxLength": 120 },
+        "qrToken": { "type": "string", "maxLength": 128 },
+        "operationId": { "type": "string", "maxLength": 128 },
+        "isLate": { "type": "boolean" },
+        "isEarlyExit": { "type": "boolean" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentCode", "studentNameBn", "studentNameEn", "className", "section", "date", "timeLabel", "eventType", "operationId", "recordedBy", "createdAt"]
+    },
+    "DailyEvaluation": {
+      "title": "DailyEvaluation",
+      "description": "Subject-wise daily student evaluation submitted by teachers.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "maxLength": 20 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "studentNameBn": { "type": "string", "maxLength": 160 },
+        "studentNameEn": { "type": "string", "maxLength": 160 },
+        "homeworkStatus": { "type": "string", "enum": ["Done", "Incomplete", "NA"] },
+        "classworkStatus": { "type": "string", "enum": ["Done", "Incomplete", "NA"] },
+        "participation": { "type": "string", "enum": ["Good", "Satisfactory", "Needs_Improvement"] },
+        "preparation": { "type": "string", "enum": ["Good", "Needs_Improvement"] },
+        "behavior": { "type": "string", "enum": ["Good", "Satisfactory", "Needs_Improvement"] },
+        "comment": { "type": "string", "maxLength": 400 },
+        "teacherUid": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 160 },
+        "operationId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["date", "className", "section", "subject", "studentId", "studentCode", "studentNameBn", "studentNameEn", "homeworkStatus", "classworkStatus", "participation", "behavior", "teacherUid", "teacherName", "operationId", "createdAt", "updatedAt"]
+    },
+    "ExamMark": {
+      "title": "ExamMark",
+      "description": "Subject-wise examination marks and computed GPA/Grade per student.",
+      "type": "object",
+      "properties": {
+        "examId": { "type": "string", "maxLength": 80 },
+        "examNameBn": { "type": "string", "maxLength": 160 },
+        "examNameEn": { "type": "string", "maxLength": 160 },
+        "academicYear": { "type": "string", "maxLength": 20 },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "studentNameBn": { "type": "string", "maxLength": 160 },
+        "studentNameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "roll": { "type": "string", "maxLength": 20 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "marksObtained": { "type": "number" },
+        "fullMarks": { "type": "number" },
+        "passMarks": { "type": "number" },
+        "grade": { "type": "string", "maxLength": 10 },
+        "gpa": { "type": "number" },
+        "published": { "type": "boolean" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["examId", "examNameBn", "examNameEn", "academicYear", "studentId", "studentCode", "studentNameBn", "studentNameEn", "className", "section", "roll", "subject", "marksObtained", "fullMarks", "passMarks", "grade", "gpa", "published", "recordedBy", "createdAt", "updatedAt"]
+    },
+    "StudentFee": {
+      "title": "StudentFee",
+      "description": "Student fee ledger, partial/full payments, and receipt tracking.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "studentNameBn": { "type": "string", "maxLength": 160 },
+        "studentNameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 40 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "feeType": { "type": "string", "enum": ["Admission", "Monthly_Tuition", "Exam", "Session", "Transport", "Other"] },
+        "monthLabel": { "type": "string", "maxLength": 40 },
+        "amountDue": { "type": "number" },
+        "discount": { "type": "number" },
+        "fine": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "status": { "type": "string", "enum": ["Unpaid", "Partial", "Paid"] },
+        "receiptNo": { "type": "string", "maxLength": 60 },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "paidDate": { "type": "string", "maxLength": 20 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "collectedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentCode", "studentNameBn", "studentNameEn", "className", "feeType", "monthLabel", "amountDue", "discount", "fine", "amountPaid", "status", "collectedBy", "createdAt", "updatedAt"]
+    },
+    "FinanceLedgerEntry": {
+      "title": "FinanceLedgerEntry",
+      "description": "School income and expense cashbook entry.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["Income", "Expense"] },
+        "category": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 400 },
+        "amount": { "type": "number" },
+        "accountType": { "type": "string", "enum": ["Cash", "Bank"] },
+        "date": { "type": "string", "maxLength": 20 },
+        "referenceNo": { "type": "string", "maxLength": 60 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "category", "description", "amount", "accountType", "date", "recordedBy", "createdAt"]
+    },
+    "NotificationQueueItem": {
+      "title": "NotificationQueueItem",
+      "description": "Multi-channel notification delivery log and queue (WhatsApp, Facebook Messenger, Push Notification).",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 160 },
+        "recipientPhone": { "type": "string", "maxLength": 40 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "channel": { "type": "string", "enum": ["WhatsApp", "Messenger", "Push", "Both", "All"] },
+        "templateType": { "type": "string", "enum": ["Attendance_Entry", "Attendance_Exit_Evaluation", "Daily_Evaluation", "Absent", "Exam_Result", "Notice", "Fee_Update", "Direct_Message"] },
+        "messageBn": { "type": "string", "maxLength": 1000 },
+        "messageEn": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "messengerStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "pushStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "errorReason": { "type": "string", "maxLength": 300 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "recipientName", "channel", "templateType", "messageBn", "messageEn", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and academic change audit log.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "maxLength": 100 },
+        "module": { "type": "string", "maxLength": 100 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "module", "targetId", "summary", "actorUid", "actorRole", "createdAt"]
+    },
+    "SchoolMessage": {
+      "title": "SchoolMessage",
+      "description": "Direct and broadcast internal messages for teachers, staff, and administration.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 160 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "recipientType": { "type": "string", "enum": ["student", "all_staff", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 160 },
+        "recipientPhone": { "type": "string", "maxLength": 40 },
+        "subject": { "type": "string", "maxLength": 160 },
+        "body": { "type": "string", "maxLength": 1500 },
+        "sendWhatsapp": { "type": "boolean" },
+        "whatsappStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "messengerStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "pushStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "senderName", "senderRole", "recipientType", "recipientId", "recipientName", "subject", "body", "sendWhatsapp", "whatsappStatus", "read", "createdAt"]
+    },
+    "LibraryBook": {
+      "title": "LibraryBook",
+      "description": "Digital school library book with audience visibility controls, optional cover image, and PDF attachment.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "author": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Textbook", "Reference", "Literature", "Science", "Exam_Guide", "Other"] },
+        "description": { "type": "string", "maxLength": 1000 },
+        "visibility": { "type": "string", "enum": ["Public", "All", "Students", "Teachers", "Specific_Class"] },
+        "targetClass": { "type": "string", "maxLength": 40 },
+        "coverUrl": { "type": "string", "maxLength": 1000 },
+        "coverPublicId": { "type": "string", "maxLength": 300 },
+        "pdfUrl": { "type": "string", "maxLength": 1000 },
+        "pdfFileName": { "type": "string", "maxLength": 240 },
+        "pdfSizeBytes": { "type": "number" },
+        "published": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["titleBn", "titleEn", "category", "visibility", "pdfUrl", "published", "createdBy", "createdAt", "updatedAt"]
+    },
+    "GuardianMessenger": {
+      "title": "GuardianMessenger",
+      "description": "Mapping between Meta Page-Scoped User ID (PSID) and one or more linked student records.",
+      "type": "object",
+      "properties": {
+        "psid": { "type": "string", "maxLength": 80 },
+        "guardianName": { "type": "string", "maxLength": 160 },
+        "studentIds": { "type": "array" },
+        "studentNames": { "type": "array" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "consent": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "disconnected", "blocked"] },
+        "lastInteractionAt": { "type": "string", "maxLength": 40 },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "linkedSource": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["psid", "consent", "status", "updatedAt"]
+    },
+    "MessengerLog": {
+      "title": "MessengerLog",
+      "description": "Audit and delivery history log for Meta Facebook Messenger API outbound and webhook inbound events.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentCode": { "type": "string", "maxLength": 40 },
+        "studentName": { "type": "string", "maxLength": 160 },
+        "guardianName": { "type": "string", "maxLength": 160 },
+        "psid": { "type": "string", "maxLength": 80 },
+        "moduleType": { "type": "string", "maxLength": 60 },
+        "subject": { "type": "string", "maxLength": 160 },
+        "messageText": { "type": "string", "maxLength": 1500 },
+        "direction": { "type": "string", "enum": ["inbound", "outbound"] },
+        "status": { "type": "string", "enum": ["Pending", "Sent", "Failed", "Skipped"] },
+        "messagingType": { "type": "string", "maxLength": 40 },
+        "tag": { "type": "string", "maxLength": 60 },
+        "fbMessageId": { "type": "string", "maxLength": 140 },
+        "errorCode": { "type": "string", "maxLength": 40 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "sentByName": { "type": "string", "maxLength": 160 },
+        "sentByRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["psid", "moduleType", "direction", "status", "createdAt"]
+    },
+    "MessengerSettings": {
+      "title": "MessengerSettings",
+      "description": "Meta Messenger Page connection state, webhook timestamps, and 24-hour policy options.",
+      "type": "object",
+      "properties": {
+        "pageId": { "type": "string", "maxLength": 80 },
+        "pageName": { "type": "string", "maxLength": 200 },
+        "pageUsername": { "type": "string", "maxLength": 160 },
+        "webhookVerified": { "type": "boolean" },
+        "enforce24hWindow": { "type": "boolean" },
+        "allowMessageTagFallback": { "type": "boolean" },
+        "defaultMessageTag": { "type": "string", "maxLength": 60 },
+        "enabledModules": { "type": "object" },
+        "lastWebhookEventAt": { "type": "string", "maxLength": 40 },
+        "lastConnectionTestAt": { "type": "string", "maxLength": 40 },
+        "lastSuccessfulSendAt": { "type": "string", "maxLength": 40 },
+        "lastError": { "type": "string", "maxLength": 400 },
+        "lastErrorAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["updatedAt"]
+    },
+    "MessengerTemplate": {
+      "title": "MessengerTemplate",
+      "description": "Configurable message templates for Facebook Messenger module triggers.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 60 },
+        "titleBn": { "type": "string", "maxLength": 160 },
+        "bodyBn": { "type": "string", "maxLength": 800 },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["key", "bodyBn", "enabled", "updatedAt"]
+    },
+    "MessengerQueueEntry": {
+      "title": "MessengerQueueEntry",
+      "description": "Idempotent webhook event deduplication and Messenger dispatch tracking record.",
+      "type": "object",
+      "properties": {
+        "psid": { "type": "string", "maxLength": 80 },
+        "eventType": { "type": "string", "maxLength": 40 },
+        "rawMid": { "type": "string", "maxLength": 140 },
+        "status": { "type": "string", "maxLength": 40 },
+        "receivedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["psid", "status", "receivedAt"]
+    },
+    "MessengerConversation": {
+      "title": "MessengerConversation",
+      "description": "Direct, group, or class broadcast conversation metadata for Central Messenger.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "participantUids": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "participantRoles": { "type": "object" },
+        "adminUids": { "type": "array" },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "includeParentsCopy": { "type": "boolean" },
+        "lastMessageText": { "type": "string", "maxLength": 300 },
+        "lastMessageAt": { "type": "string", "maxLength": 40 },
+        "lastSenderUid": { "type": "string", "maxLength": 128 },
+        "lastSenderName": { "type": "string", "maxLength": 160 },
+        "unreadByUid": { "type": "object" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["type", "title", "participantUids", "createdBy", "createdAt", "updatedAt"]
+    },
+    "MessengerMessage": {
+      "title": "MessengerMessage",
+      "description": "Text-only, <=200-word message item belonging to a conversation.",
+      "type": "object",
+      "properties": {
+        "clientMessageId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "conversationType": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 160 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "text": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "category": { "type": "string", "maxLength": 40 },
+        "readByUids": { "type": "array" },
+        "read": { "type": "boolean" },
+        "clientCreatedAt": { "type": "string", "maxLength": 40 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "conversationType", "senderUid", "senderName", "senderRole", "text", "wordCount", "createdAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Group chat membership and admin/moderator role entry.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "maxLength": 60 },
+        "groupRole": { "type": "string", "enum": ["admin", "moderator", "member"] },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "userUid", "displayName", "role", "groupRole", "addedByUid", "addedAt"]
+    },
+    "ClassBroadcast": {
+      "title": "ClassBroadcast",
+      "description": "Teacher class broadcast history with optional guardian copy.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "className": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 40 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 160 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "text": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "includeParentsCopy": { "type": "boolean" },
+        "recipientCount": { "type": "number" },
+        "recipientUids": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "className", "senderUid", "senderName", "text", "wordCount", "includeParentsCopy", "recipientCount", "createdAt"]
+    },
+    "SchoolAnnouncement": {
+      "title": "SchoolAnnouncement",
+      "description": "Official School Admin announcement sent with authentic school identity.",
+      "type": "object",
+      "properties": {
+        "schoolNameBn": { "type": "string", "maxLength": 200 },
+        "schoolNameEn": { "type": "string", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 200 },
+        "body": { "type": "string", "maxLength": 3000 },
+        "wordCount": { "type": "number" },
+        "audienceType": { "type": "string", "enum": ["all_students", "all_parents", "all_teachers", "all_staff", "specific_class", "specific_section", "selected_students", "selected_parents"] },
+        "targetClass": { "type": "string", "maxLength": 40 },
+        "targetSection": { "type": "string", "maxLength": 40 },
+        "targetStudentIds": { "type": "array" },
+        "recipientUids": { "type": "array" },
+        "recipientCount": { "type": "number" },
+        "sendPush": { "type": "boolean" },
+        "showPopup": { "type": "boolean" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["schoolNameBn", "schoolNameEn", "title", "body", "wordCount", "audienceType", "recipientCount", "sendPush", "showPopup", "createdByUid", "createdAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Per-user inbox item for gate, attendance, absence, evaluation, homework, fees, results, notice, and official messages.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 60 },
+        "messageTypeKey": { "type": "string", "maxLength": 60 },
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "bodyBn": { "type": "string", "maxLength": 3000 },
+        "bodyEn": { "type": "string", "maxLength": 3000 },
+        "senderName": { "type": "string", "maxLength": 200 },
+        "senderRole": { "type": "string", "maxLength": 60 },
+        "isOfficialSchoolMessage": { "type": "boolean" },
+        "showPopup": { "type": "boolean" },
+        "popupDismissed": { "type": "boolean" },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 40 },
+        "deliveryStatus": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "pushStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
+        "errorReason": { "type": "string", "maxLength": 300 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "relatedDocId": { "type": "string", "maxLength": 128 },
+        "dedupeKey": { "type": "string", "maxLength": 160 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["recipientUid", "category", "titleBn", "titleEn", "bodyBn", "bodyEn", "senderName", "read", "deliveryStatus", "eventTime", "serverSyncTime", "createdAt"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "User sound, tone, volume, category mute, and mute-all preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "soundEnabled": { "type": "boolean" },
+        "selectedPreset": { "type": "string", "enum": ["default_chime", "soft_ping", "school_bell", "gentle_drop", "urgent_alert"] },
+        "volume": { "type": "number" },
+        "muteAll": { "type": "boolean" },
+        "muteAllUntil": { "type": "string", "maxLength": 40 },
+        "categorySoundEnabled": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "soundEnabled", "selectedPreset", "volume", "muteAll", "updatedAt"]
+    },
+    "BlockedUser": {
+      "title": "BlockedUser",
+      "description": "Personal messaging block list entry owned by blockerUid.",
+      "type": "object",
+      "properties": {
+        "blockerUid": { "type": "string", "maxLength": 128 },
+        "blockedUid": { "type": "string", "maxLength": 128 },
+        "blockedName": { "type": "string", "maxLength": 160 },
+        "blockedRole": { "type": "string", "maxLength": 60 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["blockerUid", "blockedUid", "blockedName", "blockedRole", "createdAt"]
+    },
+    "MessageMuteSetting": {
+      "title": "MessageMuteSetting",
+      "description": "Per-conversation, per-user, or temporary mute configuration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["conversation", "user", "category"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 160 },
+        "muted": { "type": "boolean" },
+        "mutedUntil": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerUid", "targetType", "targetId", "muted", "updatedAt"]
+    },
+    "DeviceToken": {
+      "title": "DeviceToken",
+      "description": "Multi-device FCM/Web Push token registration mapped to user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 60 },
+        "token": { "type": "string", "maxLength": 1000 },
+        "platform": { "type": "string", "enum": ["web", "android", "ios"] },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "role", "token", "platform", "active", "updatedAt"]
+    },
+    "MessageDeliveryLog": {
+      "title": "MessageDeliveryLog",
+      "description": "Delivery telemetry log with status and retry tracking.",
+      "type": "object",
+      "properties": {
+        "messageTypeKey": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "maxLength": 60 },
+        "channel": { "type": "string", "enum": ["in_app", "web_push", "fcm_v1", "whatsapp", "fb_messenger"] },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 160 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "bodyPreview": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["Pending", "Sent", "Delivered", "Failed"] },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "dedupeKey": { "type": "string", "maxLength": 160 },
+        "eventTime": { "type": "string", "maxLength": 40 },
+        "serverSyncTime": { "type": "string", "maxLength": 40 },
+        "retryCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["messageTypeKey", "category", "channel", "recipientName", "bodyPreview", "status", "eventTime", "serverSyncTime", "retryCount", "createdAt", "updatedAt"]
+    },
+    "DeletionHistoryRecord": {
+      "title": "DeletionHistoryRecord",
+      "description": "Immutable record of Year-Month database purge verified after local backup.",
+      "type": "object",
+      "properties": {
+        "targetYear": { "type": "string", "maxLength": 10 },
+        "targetMonth": { "type": "string", "maxLength": 10 },
+        "totalDeleted": { "type": "number" },
+        "deletedCounts": { "type": "object" },
+        "cloudinaryDestroyed": { "type": "number" },
+        "backupFileName": { "type": "string", "maxLength": 240 },
+        "backupSha256": { "type": "string", "maxLength": 128 },
+        "backupSizeBytes": { "type": "number" },
+        "deletedByUid": { "type": "string", "maxLength": 128 },
+        "deletedByEmail": { "type": "string", "maxLength": 200 },
+        "deletedByRole": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["targetYear", "targetMonth", "totalDeleted", "backupFileName", "backupSha256", "deletedByUid", "deletedByRole", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role grants."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User profiles and RBAC role mappings."
+    },
+    "/school_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SchoolSettings" },
+      "description": "School profile, academic policies, and public Cloudinary upload preset."
+    },
+    "/school_summary/{summaryId}": {
+      "schema": { "$ref": "#/entities/SchoolSummary" },
+      "description": "Unified school-wide aggregate statistics displayed identically on all portals."
+    },
+    "/home_banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/HomeBanner" },
+      "description": "Dynamic home page banners hosted on Cloudinary."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Central notice board announcements."
+    },
+    "/student_public_profiles/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentPublicProfile" },
+      "description": "Non-PII public student directory profiles."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentPrivateRecord" },
+      "description": "Private student records including guardian PII."
+    },
+    "/teacher_public_profiles/{teacherId}": {
+      "schema": { "$ref": "#/entities/TeacherPublicProfile" },
+      "description": "Non-PII public teacher directory profiles."
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/TeacherPrivateRecord" },
+      "description": "Private teacher and staff records."
+    },
+    "/qr_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/QrToken" },
+      "description": "Secure opaque QR tokens for student, teacher, and staff ID cards."
+    },
+    "/scanner_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/ScannerDevice" },
+      "description": "Registered QR scanner devices."
+    },
+    "/attendance_events/{eventId}": {
+      "schema": { "$ref": "#/entities/AttendanceEvent" },
+      "description": "QR and manual attendance scan events."
+    },
+    "/daily_evaluations/{evalId}": {
+      "schema": { "$ref": "#/entities/DailyEvaluation" },
+      "description": "Subject-wise daily student evaluations."
+    },
+    "/exam_marks/{markId}": {
+      "schema": { "$ref": "#/entities/ExamMark" },
+      "description": "Subject-wise exam marks and grades."
+    },
+    "/student_fees/{feeId}": {
+      "schema": { "$ref": "#/entities/StudentFee" },
+      "description": "Student fee ledger and receipts."
+    },
+    "/finance_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/FinanceLedgerEntry" },
+      "description": "School income and expense cashbook entries."
+    },
+    "/notification_queue/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationQueueItem" },
+      "description": "Multi-channel notification queue and delivery status (WhatsApp, Messenger, Push)."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Security and academic change audit logs."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SchoolMessage" },
+      "description": "Direct and broadcast internal messages for teachers and staff."
+    },
+    "/library_books/{bookId}": {
+      "schema": { "$ref": "#/entities/LibraryBook" },
+      "description": "School digital library books with visibility controls and PDF uploads."
+    },
+    "/guardian_messenger/{psid}": {
+      "schema": { "$ref": "#/entities/GuardianMessenger" },
+      "description": "Guardian Facebook PSID to student mapping and 24-hour interaction timestamp."
+    },
+    "/messenger_logs/{logId}": {
+      "schema": { "$ref": "#/entities/MessengerLog" },
+      "description": "Facebook Messenger outbound & inbound delivery audit logs."
+    },
+    "/messenger_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/MessengerSettings" },
+      "description": "Meta Messenger Page connection diagnostics and policy settings."
+    },
+    "/messenger_templates/{templateId}": {
+      "schema": { "$ref": "#/entities/MessengerTemplate" },
+      "description": "Facebook Messenger module notification templates."
+    },
+    "/messenger_queue/{queueId}": {
+      "schema": { "$ref": "#/entities/MessengerQueueEntry" },
+      "description": "Idempotent webhook message deduplication and Messenger queue state."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/MessengerConversation" },
+      "description": "Direct, group, and class broadcast conversation metadata."
+    },
+    "/messenger_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MessengerMessage" },
+      "description": "Text-only, <=200-word conversation messages."
+    },
+    "/group_members/{memberId}": {
+      "schema": { "$ref": "#/entities/GroupMember" },
+      "description": "Group chat members and moderator permissions."
+    },
+    "/class_broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/ClassBroadcast" },
+      "description": "Teacher class broadcast messages."
+    },
+    "/school_announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/SchoolAnnouncement" },
+      "description": "Official School Admin announcements."
+    },
+    "/user_notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "User inbox notifications across all school event categories."
+    },
+    "/notification_preferences/{uid}": {
+      "schema": { "$ref": "#/entities/NotificationPreference" },
+      "description": "User sound, preset, volume, and mute preferences."
+    },
+    "/blocked_users/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockedUser" },
+      "description": "Personal user blocking policy records."
+    },
+    "/message_mute_settings/{muteId}": {
+      "schema": { "$ref": "#/entities/MessageMuteSetting" },
+      "description": "Conversation and user mute records."
+    },
+    "/device_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/DeviceToken" },
+      "description": "Multi-device FCM/Web Push tokens."
+    },
+    "/message_delivery_logs/{logId}": {
+      "schema": { "$ref": "#/entities/MessageDeliveryLog" },
+      "description": "Delivery status and retry logs for automated and manual dispatches."
+    },
+    "/deletion_history/{historyId}": {
+      "schema": { "$ref": "#/entities/DeletionHistoryRecord" },
+      "description": "Immutable history of Year-Month database deletions backed up locally first."
+    }
+  }
+}
